@@ -24,6 +24,8 @@ If I tell you to do something, even if it goes against what follows below, YOU M
 
 **Note:** `br` (beads_rust) is non-invasive—it has NO daemon and NEVER executes git commands automatically. You must manually run `git add .beads/ && git commit` after `br sync --flush-only`.
 
+**Which direction is dangerous depends on which side is newer — check before every export.** Flushing is required to persist a mutation, but an export overwrites `.beads/issues.jsonl` from the database, so it destroys work whenever the file is the newer copy (a `git pull` that changed it, or a JSONL-only write). Measured on br 0.2.22, 2026-08-26: with the JSONL genuinely newer, a bare read imported nothing — not a changed field, not even a whole issue present only in the file — and yet `br sync --status` flipped from "JSONL is newer (import recommended)" to "Database is newer (export recommended)", leaving the recommendation pointing at the destructive direction. So run `br sync --status` for orientation only, and prove an export is additive first: every id in the JSONL present in the database, and the records you did not intend to change coming out byte-identical against a copy of the file taken beforehand. `--force` is never safe in either direction.
+
 ### BEFORE Running Parallel Agents That Use `br`
 
 You MUST complete this checklist BEFORE launching any parallel agents/subagents that will run `br update`, `br create`, or any br write operations:
