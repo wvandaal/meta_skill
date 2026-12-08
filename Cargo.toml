@@ -65,8 +65,10 @@ fsqlite-error = "0.5.1"
 # Search
 tantivy = "0.27.0"
 
-# Git (use vendored-openssl for musl cross-compilation)
-git2 = { version = "0.21.0", features = ["vendored-openssl"] }
+# Git (use vendored-openssl for musl cross-compilation). git2 0.21 has no default
+# features, so `https` must be named or every https:// sync remote fails with
+# "there is no TLS stream available".
+git2 = { version = "0.21.0", features = ["https", "vendored-openssl"] }
 
 # Terminal output
 colored = "3.0.0"

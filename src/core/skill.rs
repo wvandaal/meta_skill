@@ -8,6 +8,25 @@ fn default_format_version() -> String {
     SkillSpec::FORMAT_VERSION.to_string()
 }
 
+/// Accepts a YAML/JSON number where a version string is expected: hand-written
+/// frontmatter commonly says `version: 1`.
+fn version_string<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Version {
+        Text(String),
+        Unsigned(u64),
+        Signed(i64),
+        Float(f64),
+    }
+    Ok(match Version::deserialize(deserializer)? {
+        Version::Text(text) => text,
+        Version::Unsigned(n) => n.to_string(),
+        Version::Signed(n) => n.to_string(),
+        Version::Float(n) => n.to_string(),
+    })
+}
+
 /// A skill definition
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Skill {
@@ -176,8 +195,8 @@ pub struct SkillMetadata {
     /// Human-readable name
     #[serde(default)]
     pub name: String,
-    /// Version
-    #[serde(default)]
+    /// Version (a bare number such as `version: 1` is read as its text)
+    #[serde(default, deserialize_with = "version_string")]
     pub version: String,
     /// Description
     #[serde(default)]
@@ -1118,11 +1137,16 @@ fn parse_target_op_rhs(input: &str) -> Option<(String, VersionOp, String)> {
 
 /// Rule-level evidence index for provenance and auditing.
 /// Uses `BTreeMap` for deterministic serialization (consistent JSON output).
+///
+/// Both fields default to empty, so archives written as `{}` by earlier
+/// releases still load.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct SkillEvidenceIndex {
     /// Map of rule ID to evidence references
+    #[serde(default)]
     pub rules: std::collections::BTreeMap<String, Vec<EvidenceRef>>,
     /// Coverage statistics
+    #[serde(default)]
     pub coverage: EvidenceCoverage,
 }
 
@@ -1243,6 +1267,12 @@ pub struct BlockLens {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn evidence_index_written_as_empty_object_loads_empty() {
+        let evidence: SkillEvidenceIndex = serde_json::from_str("{}").unwrap();
+        assert!(evidence.rules.is_empty());
+    }
 
     #[test]
     fn test_plain_tool_names() {

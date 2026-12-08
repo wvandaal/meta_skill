@@ -850,6 +850,14 @@ mod tests {
     use super::*;
     use tempfile::tempdir;
 
+    #[test]
+    fn libgit2_is_built_with_https_for_sync_remotes() {
+        assert!(
+            git2::Version::get().https(),
+            "git2 needs the `https` feature"
+        );
+    }
+
     fn sample_spec(id: &str) -> SkillSpec {
         SkillSpec {
             format_version: SkillSpec::FORMAT_VERSION.to_string(),

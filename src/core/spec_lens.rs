@@ -668,6 +668,13 @@ mod tests {
     use super::{BlockType, PREAMBLE_SECTION_ID, compile_markdown, parse_markdown};
 
     #[test]
+    fn numeric_frontmatter_version_is_accepted_as_text() {
+        let content = "---\nname: aws-blocks\ndescription: x\nversion: 1\n---\n\n# AWS Blocks\n";
+        assert_eq!(super::frontmatter_error(content), None);
+        assert_eq!(parse_markdown(content).unwrap().metadata.version, "1");
+    }
+
+    #[test]
     fn source_map_points_to_each_emitted_block_despite_repeated_unicode_text() {
         let mut spec =
             parse_markdown("# Résumé\n\nRepeated café.\n\n## Rules\n\nRepeated café.\n").unwrap();
