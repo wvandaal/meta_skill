@@ -1,3 +1,6 @@
+// This module provides utility methods for E2E tests; not all are used in every test module.
+#![allow(dead_code)]
+
 //! E2E test fixture with comprehensive logging and checkpointing.
 //!
 //! This module provides a rich test fixture for end-to-end testing with:
@@ -684,7 +687,7 @@ impl E2EFixture {
             if let Ok(val) = std::env::var(var) {
                 // Truncate PATH to avoid noise
                 let val = if var == "PATH" && val.len() > 100 {
-                    format!("{}...", &val[..100])
+                    truncate(&val, 100)
                 } else {
                     val
                 };
@@ -874,7 +877,7 @@ impl E2EFixture {
                                 let s = String::from_utf8_lossy(t);
                                 // Truncate long text values
                                 if s.len() > 100 {
-                                    serde_json::json!(format!("{}...", &s[..100]))
+                                    serde_json::json!(truncate(s.as_ref(), 100))
                                 } else {
                                     serde_json::json!(s)
                                 }
@@ -1262,7 +1265,7 @@ impl E2EFixture {
         println!("[CMD] Exit: {} ({:?})", result.exit_code, elapsed);
         if !stdout.is_empty() {
             let preview = if stdout.len() > 500 {
-                format!("{}...", &stdout[..500])
+                truncate(&stdout, 500)
             } else {
                 stdout.clone()
             };
@@ -1363,7 +1366,7 @@ impl E2EFixture {
         println!("[CMD] Exit: {} ({:?})", result.exit_code, elapsed);
         if !stdout.is_empty() {
             let preview = if stdout.len() > 500 {
-                format!("{}...", &stdout[..500])
+                truncate(&stdout, 500)
             } else {
                 stdout.clone()
             };
@@ -1818,7 +1821,7 @@ impl E2EFixture {
 "#,
                 i + 1,
                 escape_html(&step.name),
-                &step.category,
+                step.category,
                 step.duration,
                 status_class,
                 status_icon

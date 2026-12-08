@@ -20,7 +20,7 @@ pub mod progress;
 #[command(author, version, about, long_about = None)]
 #[command(propagate_version = true)]
 pub struct Cli {
-    /// [DEPRECATED] Enable JSON output for machine consumption.
+    /// **Deprecated:** Enable JSON output for machine consumption.
     /// Use --output-format=json or -m instead.
     /// This flag is maintained for backward compatibility with existing integrations.
     #[arg(long, global = true, hide = true)]
@@ -75,14 +75,26 @@ pub enum ColorMode {
 }
 
 impl Cli {
-    /// Get the effective output format, considering flags for backward compatibility.
+    /// Check whether `MS_ROBOT` (or fallback `ROBOT_MODE`) is enabled in the environment.
+    #[must_use]
+    pub fn env_robot_enabled() -> bool {
+        let is_truthy =
+            |v: &str| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes");
+        if let Ok(v) = std::env::var("MS_ROBOT") {
+            return is_truthy(&v);
+        }
+        std::env::var("ROBOT_MODE").is_ok_and(|v| is_truthy(&v))
+    }
+
+    /// Get the effective output format, considering flags and environment variables.
     ///
     /// Priority order:
     /// 1. `--plain` → Plain format
-    /// 2. `--output-format` → Explicit format (highest explicit priority)
-    /// 3. `--machine` → JSON format (shorthand)
-    /// 4. `--robot` → JSON format (deprecated, backward compat)
-    /// 5. Default → Human format
+    /// 2. `--output-format` (`-O`) → Explicit format (highest explicit priority)
+    /// 3. `--machine` (`-m`) → JSON format (shorthand)
+    /// 4. `--robot` or `MS_ROBOT=1` → `MS_ROBOT_FORMAT` (if set) or JSON format
+    /// 5. `MS_OUTPUT_FORMAT` → Format from environment
+    /// 6. Default → Human format
     #[must_use]
     pub fn output_format(&self) -> OutputFormat {
         // --plain takes precedence
@@ -100,13 +112,25 @@ impl Cli {
             return OutputFormat::Json;
         }
 
-        // --robot (deprecated) maps to JSON for backward compat
-        if self.robot {
-            return OutputFormat::Json;
+        // --robot (deprecated) or MS_ROBOT=1 maps to MS_ROBOT_FORMAT or JSON
+        if self.robot || Self::env_robot_enabled() {
+            if let Ok(fmt_str) = std::env::var("MS_ROBOT_FORMAT") {
+                if let Some(fmt) = OutputFormat::from_str_loose(&fmt_str) {
+                    return fmt;
+                }
+            }
+            return OutputFormat::from_args(true, None);
+        }
+
+        // Check MS_OUTPUT_FORMAT env var
+        if let Ok(fmt_str) = std::env::var("MS_OUTPUT_FORMAT") {
+            if let Some(fmt) = OutputFormat::from_str_loose(&fmt_str) {
+                return fmt;
+            }
         }
 
         // Default
-        OutputFormat::Human
+        OutputFormat::from_args(false, self.output_format)
     }
 
     /// Check if plain mode is forced via CLI flags or color mode.
@@ -136,6 +160,9 @@ pub enum Commands {
 
     /// Import skills from unstructured text documents
     Import(commands::import::ImportArgs),
+
+    /// Compile a canonical JSON skill specification to Markdown
+    Compile(commands::compile::CompileArgs),
 
     /// Index skills from configured paths
     Index(commands::index::IndexArgs),
@@ -239,6 +266,9 @@ pub enum Commands {
     /// Migrate skills to latest spec format
     Migrate(commands::migrate::MigrateArgs),
 
+    /// Inspect archived skill versions and compare complete packages
+    Version(commands::version::VersionArgs),
+
     /// Check for and apply updates
     Update(commands::update::UpdateArgs),
 
@@ -304,4 +334,10 @@ pub enum Commands {
 
     /// Test embedding backends
     Embed(commands::embed::EmbedArgs),
+
+    /// Analyze topic coverage across CASS sessions
+    Coverage(commands::cross_project::CoverageArgs),
+
+    /// Mark a CASS session as exemplary or anti-pattern for skill mining
+    Mark(commands::cross_project::MarkArgs),
 }

@@ -22,6 +22,7 @@ pub mod browse;
 pub mod build;
 pub mod bundle;
 pub mod cm;
+pub mod compile;
 pub mod config;
 pub mod conflicts;
 pub mod contract;
@@ -73,6 +74,7 @@ pub mod test;
 pub mod unhide;
 pub mod update;
 pub mod validate;
+pub mod version;
 
 /// Dispatch a command to its handler
 pub fn run(ctx: &AppContext, command: &Commands) -> Result<()> {
@@ -80,6 +82,7 @@ pub fn run(ctx: &AppContext, command: &Commands) -> Result<()> {
         Commands::Auth(args) => auth::run(ctx, args),
         Commands::Antipatterns(args) => antipatterns::run(ctx, args),
         Commands::Init(args) => init::run(ctx, args),
+        Commands::Compile(args) => compile::run(ctx.output_format, args),
         Commands::Import(args) => import::run(ctx, args),
         Commands::Index(args) => index::run(ctx, args),
         Commands::Search(args) => search::run(ctx, args),
@@ -114,6 +117,7 @@ pub fn run(ctx: &AppContext, command: &Commands) -> Result<()> {
         Commands::Conflicts(args) => conflicts::run(ctx, args),
         Commands::Contract(args) => contract::run(ctx, args),
         Commands::Migrate(args) => migrate::run(ctx, args),
+        Commands::Version(args) => version::run(ctx, args),
         Commands::Cm(args) => cm::run(ctx, args),
         Commands::Update(args) => update::run(ctx, args),
         Commands::Bandit(args) => bandit::run(ctx, args),
@@ -137,6 +141,8 @@ pub fn run(ctx: &AppContext, command: &Commands) -> Result<()> {
         Commands::Mcp(args) => mcp::run(ctx, args),
         Commands::Template(args) => template::run(ctx, args),
         Commands::Embed(args) => embed::run(ctx, args),
+        Commands::Coverage(args) => cross_project::run_coverage(ctx, args),
+        Commands::Mark(args) => cross_project::run_mark(ctx, args),
     }
 }
 
@@ -184,6 +190,28 @@ pub(crate) fn resolve_skill_markdown(ctx: &AppContext, input: &str) -> Result<Pa
         let skill_md = candidate.join("SKILL.md");
         if skill_md.exists() {
             return Ok(skill_md);
+        }
+    }
+
+    // Fall back to indexed skills: resolve the input as a canonical id (or a
+    // unique human-facing name) and serve the compiled SKILL.md from the Git
+    // archive. Without this, `ms quality <id>` rejected every id that `ms list`
+    // and `ms show` accept unless the skill also lived on a configured
+    // filesystem root (issue #172).
+    let record = ctx.db.get_skill(input).ok().flatten().or_else(|| {
+        let mut by_name = ctx.db.get_skills_by_name(input).ok()?;
+        if by_name.len() == 1 {
+            Some(by_name.remove(0))
+        } else {
+            None
+        }
+    });
+    if let Some(record) = record {
+        if let Some(dir) = ctx.git.skill_path(&record.id) {
+            let skill_md = dir.join("SKILL.md");
+            if skill_md.is_file() {
+                return Ok(skill_md);
+            }
         }
     }
 

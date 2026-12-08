@@ -119,10 +119,24 @@ impl SignalBandit {
     }
 
     pub fn update(&mut self, signal: SignalType, reward: Reward, context: &SuggestionContext) {
+        self.update_weighted(signal, reward, context, 1.0);
+    }
+
+    pub(crate) fn update_weighted(
+        &mut self,
+        signal: SignalType,
+        reward: Reward,
+        context: &SuggestionContext,
+        weight: f64,
+    ) {
+        if !weight.is_finite() || weight <= 0.0 {
+            return;
+        }
+        let weight = weight.min(1.0);
         let Some(arm) = self.arms.get_mut(&signal) else {
             return;
         };
-        arm.observe(reward, self.prior);
+        arm.observe_weighted(reward, self.prior, weight);
         arm.last_selected = Some(chrono::Utc::now());
 
         let observations = arm.observations().max(1.0);
@@ -141,30 +155,13 @@ impl SignalBandit {
                         observation_count: 0,
                     });
                 entry.observation_count += 1;
-                entry.update(signal, reward);
+                entry.update_weighted(signal, reward, weight);
             }
         }
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(MsError::Io)?;
-        }
-        let json = serde_json::to_string_pretty(self)?;
-        let temp_path = path.with_extension("tmp");
-        std::fs::write(&temp_path, json).map_err(MsError::Io)?;
-        match std::fs::rename(&temp_path, path) {
-            Ok(()) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                std::fs::remove_file(path).map_err(MsError::Io)?;
-                if let Err(err) = std::fs::rename(&temp_path, path) {
-                    let _ = std::fs::remove_file(&temp_path);
-                    return Err(MsError::Io(err));
-                }
-            }
-            Err(err) => return Err(MsError::Io(err)),
-        }
-        Ok(())
+        crate::core::recovery::atomic_write(path, &serde_json::to_vec_pretty(self)?)
     }
 
     pub fn load(path: &Path) -> Result<Self> {
@@ -220,5 +217,33 @@ mod tests {
         let weights = bandit.estimated_weights(&context);
         let sum: f64 = weights.weights.values().sum();
         assert!((sum - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn contextual_feedback_round_trips_through_json_storage() {
+        use crate::suggestions::bandit::context::{ProjectSize, TimeOfDay};
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("bandit.json");
+        let mut bandit = SignalBandit::new();
+        let context = SuggestionContext {
+            tech_stack: Some("rust:workspace".to_string()),
+            time_of_day: Some(TimeOfDay::Evening),
+            project_size: Some(ProjectSize::Medium),
+            activity_pattern: Some("test:debug:repeat".to_string()),
+        };
+        bandit.update(SignalType::ProjectMatch, Reward::Success, &context);
+        bandit.save(&path).unwrap();
+        let restored = SignalBandit::load(&path).unwrap();
+        assert_eq!(restored.context_modifiers.len(), 4);
+        for key in context.keys() {
+            let modifier = restored.context_modifiers.get(&key).unwrap();
+            assert_eq!(modifier.observation_count, 1);
+            assert_eq!(modifier.probability_bonus[&SignalType::ProjectMatch], 0.05);
+        }
+        assert_eq!(
+            restored.estimated_weights(&context).weights,
+            bandit.estimated_weights(&context).weights
+        );
     }
 }

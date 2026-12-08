@@ -23,6 +23,10 @@ use super::quality::{QualityScorer, SessionQuality};
 use super::transformation::{GeneralizationValidation, SpecificToGeneralTransformer};
 use super::uncertainty::UncertaintyQueue;
 
+#[path = "brenner_checkpoint.rs"]
+mod checkpoint_store;
+pub use checkpoint_store::PersistedWizard;
+
 // =============================================================================
 // Skill Tags (Operator Algebra)
 // =============================================================================
@@ -148,6 +152,25 @@ pub struct SelectedSession {
 // Skill Draft
 // =============================================================================
 
+impl SelectedSession {
+    /// Source positions survive safety filtering, which empties excluded messages.
+    pub(crate) fn evidence_messages(&self) -> impl Iterator<Item = &super::client::SessionMessage> {
+        self.session
+            .messages
+            .iter()
+            .filter(|msg| !msg.content.trim().is_empty())
+    }
+
+    pub(crate) fn evidence_for(&self, msg: &super::client::SessionMessage) -> MoveEvidence {
+        MoveEvidence {
+            session_id: self.session.id.clone(),
+            message_indices: vec![msg.index],
+            excerpt: msg.content.trim().chars().take(512).collect(),
+            notes: None,
+        }
+    }
+}
+
 /// A draft skill being built
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BrennerSkillDraft {
@@ -167,12 +190,136 @@ pub struct BrennerSkillDraft {
     pub validation: Option<GeneralizationValidation>,
 }
 
-/// A rule in a skill
+impl BrennerSkillDraft {
+    /// Canonical source for preview, materialization checks, and publication.
+    /// Reviewed rule IDs are retained so evidence remains attached to its rule.
+    #[must_use]
+    pub fn to_spec(&self) -> crate::core::SkillSpec {
+        use crate::core::{BlockType, SkillBlock, SkillSection, SkillSpec};
+
+        let id = self
+            .name
+            .chars()
+            .map(|character| {
+                if character.is_ascii_alphanumeric() || character == '-' || character == '_' {
+                    character.to_ascii_lowercase()
+                } else {
+                    '-'
+                }
+            })
+            .collect::<String>()
+            .trim_matches('-')
+            .to_string();
+        let mut spec = SkillSpec::new(if id.is_empty() { "guided-skill" } else { &id }, &self.name);
+        spec.metadata.version = "0.1.0".into();
+        spec.metadata.description = self.description.clone();
+        spec.metadata.tags = vec!["brenner-mined".into()];
+        let mut rules = SkillSection {
+            id: "rules".into(),
+            title: "Rules".into(),
+            blocks: Vec::new(),
+        };
+        for rule in &self.rules {
+            let mut content = format!(
+                "{}\n\nConfidence: {:.0}%",
+                rule.description,
+                rule.confidence * 100.0
+            );
+            if !rule.evidence.is_empty() {
+                content.push_str("\n\nEvidence:\n");
+                for excerpt in &rule.evidence {
+                    content.push_str(&format!("- {excerpt}\n"));
+                }
+            }
+            rules.blocks.push(SkillBlock {
+                id: rule.id.clone(),
+                block_type: BlockType::Rule,
+                content,
+            });
+        }
+        if !rules.blocks.is_empty() {
+            spec.sections.push(rules);
+        }
+        if !self.examples.is_empty() {
+            spec.sections.push(SkillSection {
+                id: "examples".into(),
+                title: "Examples".into(),
+                blocks: self
+                    .examples
+                    .iter()
+                    .enumerate()
+                    .map(|(index, example)| SkillBlock {
+                        id: format!("guided-example-{index}"),
+                        block_type: BlockType::Code,
+                        content: format!(
+                            "{}\n\nContext: {}\n\n{}",
+                            example.title, example.context, example.content
+                        ),
+                    })
+                    .collect(),
+            });
+        }
+        for (id, title, items, block_type) in [
+            ("avoid", "Avoid When", &self.avoid_when, BlockType::Pitfall),
+            (
+                "calibration",
+                "Calibration",
+                &self.calibration,
+                BlockType::Text,
+            ),
+        ] {
+            if !items.is_empty() {
+                spec.sections.push(SkillSection {
+                    id: id.into(),
+                    title: title.into(),
+                    blocks: items
+                        .iter()
+                        .enumerate()
+                        .map(|(index, text)| SkillBlock {
+                            id: format!("guided-{id}-{index}"),
+                            block_type: block_type.clone(),
+                            content: text.clone(),
+                        })
+                        .collect(),
+                });
+            }
+        }
+        spec
+    }
+}
+
+/// CASS location supporting a reviewed excerpt.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RuleSource {
+    pub session_id: String,
+    pub message_range: (u32, u32),
+}
+
+impl RuleSource {
+    fn from_move(evidence: &MoveEvidence) -> Option<Self> {
+        // Older text-mode moves have no range. The old TUI used this sentinel
+        // for a filtered message and assigned it index zero.
+        if evidence.session_id.is_empty() || evidence.excerpt == "Extracted pattern evidence" {
+            return None;
+        }
+        let first = u32::try_from(*evidence.message_indices.iter().min()?).ok()?;
+        let last = u32::try_from(*evidence.message_indices.iter().max()?).ok()?;
+        Some(Self {
+            session_id: evidence.session_id.clone(),
+            message_range: (first, last),
+        })
+    }
+}
+
+/// A rule in a skill.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SkillRule {
     pub id: String,
     pub description: String,
     pub evidence: Vec<String>,
+    /// Source of the first evidence excerpt, when captured during review.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<RuleSource>,
     pub confidence: f32,
 }
 
@@ -239,6 +386,191 @@ pub struct TestResults {
     pub issues: Vec<String>,
 }
 
+impl TestResults {
+    /// A common, scope-limited report for both interactive frontends.
+    #[must_use]
+    pub fn report(&self) -> String {
+        let retrieval = if self.retrieval_tests_total == 0 {
+            "not run".to_string()
+        } else {
+            format!(
+                "{}/{} passed",
+                self.retrieval_tests_passed, self.retrieval_tests_total
+            )
+        };
+        let mut report = format!(
+            "Canonical skill validation: {}\nIsolated BM25 retrieval: {retrieval}\n\
+             These checks do not execute the skill or measure ranking against your catalog.",
+            if self.validation_passed {
+                "PASSED"
+            } else {
+                "FAILED"
+            }
+        );
+        for issue in &self.issues {
+            report.push_str(&format!("\n- {issue}"));
+        }
+        report
+    }
+}
+
+/// Exercise the same canonical package the build command publishes, without
+/// changing the user's catalog or executing any instructions from the draft.
+fn materialization_test(draft: &BrennerSkillDraft, topic: &str) -> TestResults {
+    let mut results = TestResults {
+        retrieval_tests_passed: 0,
+        retrieval_tests_total: 0,
+        validation_passed: true,
+        issues: Vec::new(),
+    };
+    let spec = draft.to_spec();
+    let markdown = crate::core::spec_lens::compile_markdown(&spec);
+
+    if draft.name.trim().is_empty() || draft.rules.is_empty() {
+        results.validation_passed = false;
+        results
+            .issues
+            .push("The draft needs a name and at least one accepted rule.".into());
+    }
+    for rule in &draft.rules {
+        if rule.id.trim().is_empty() || rule.description.trim().is_empty() {
+            results.validation_passed = false;
+            results
+                .issues
+                .push(format!("Rule '{}' needs an ID and a description.", rule.id));
+        }
+        if !rule.confidence.is_finite() || !(0.0..=1.0).contains(&rule.confidence) {
+            results.validation_passed = false;
+            results
+                .issues
+                .push(format!("Rule '{}' has invalid confidence.", rule.id));
+        }
+    }
+    match crate::core::validation::validate(&spec) {
+        Ok(warnings) => results.issues.extend(
+            warnings
+                .into_iter()
+                .map(|warning| format!("{}: {}", warning.field, warning.message)),
+        ),
+        Err(error) => {
+            results.validation_passed = false;
+            results.issues.push(format!("Canonical spec: {error}"));
+        }
+    }
+    match crate::core::spec_lens::parse_markdown(&markdown)
+        .and_then(|parsed| crate::core::validation::validate(&parsed))
+    {
+        Ok(_) => {}
+        Err(error) => {
+            results.validation_passed = false;
+            results.issues.push(format!("Compiled markdown: {error}"));
+        }
+    }
+
+    let mut lint = crate::lint::ValidationEngine::with_defaults();
+    for rule in crate::lint::all_rules() {
+        lint.register(rule);
+    }
+    let diagnostics = lint.validate(&spec);
+    results.validation_passed &= diagnostics.passed;
+    results
+        .issues
+        .extend(diagnostics.diagnostics.iter().map(ToString::to_string));
+
+    if !results.validation_passed {
+        results
+            .issues
+            .push("Retrieval was skipped because validation failed.".into());
+        return results;
+    }
+
+    if let Err(error) = materialization_retrieval(&spec, &markdown, draft, topic, &mut results) {
+        results.validation_passed = false;
+        results
+            .issues
+            .push(format!("Search indexing failed: {error}"));
+    }
+    results
+}
+
+fn materialization_retrieval(
+    spec: &crate::core::SkillSpec,
+    markdown: &str,
+    draft: &BrennerSkillDraft,
+    topic: &str,
+    results: &mut TestResults,
+) -> Result<()> {
+    let mut queries = Vec::new();
+    for text in std::iter::once(topic).chain(
+        draft
+            .examples
+            .iter()
+            .map(|example| example.context.as_str()),
+    ) {
+        // Quote natural-language terms so punctuation and words such as AND
+        // cannot accidentally turn a topic into query syntax.
+        let query = text
+            .split(|character: char| !character.is_alphanumeric())
+            .filter(|word| !word.is_empty())
+            .take(32)
+            .map(|word| format!("\"{word}\""))
+            .collect::<Vec<_>>()
+            .join(" ");
+        if !query.is_empty() && !queries.contains(&query) {
+            queries.push(query);
+        }
+        if queries.len() == 8 {
+            break;
+        }
+    }
+    if queries.is_empty() {
+        results
+            .issues
+            .push("No searchable topic or example context was available for retrieval.".into());
+        return Ok(());
+    }
+
+    let record = crate::storage::sqlite::SkillRecord {
+        id: spec.metadata.id.clone(),
+        name: spec.metadata.name.clone(),
+        description: spec.metadata.description.clone(),
+        version: Some(spec.metadata.version.clone()),
+        author: spec.metadata.author.clone(),
+        source_path: String::new(),
+        source_layer: "project".into(),
+        git_remote: None,
+        git_commit: None,
+        content_hash: String::new(),
+        body: markdown.to_string(),
+        metadata_json: serde_json::to_string(&spec.metadata)?,
+        assets_json: "{}".into(),
+        token_count: i64::try_from(markdown.len() / 4).unwrap_or(i64::MAX),
+        quality_score: 0.0,
+        indexed_at: String::new(),
+        modified_at: String::new(),
+        is_deprecated: false,
+        deprecation_reason: None,
+    };
+    let index = crate::search::Bm25Index::open_in_memory()?;
+    index.index_skill(&record)?;
+    index.commit()?;
+    for query in queries {
+        results.retrieval_tests_total += 1;
+        match index.search(&query, 1) {
+            Ok(matches) if matches.iter().any(|hit| hit.skill_id == spec.metadata.id) => {
+                results.retrieval_tests_passed += 1;
+            }
+            Ok(_) => results
+                .issues
+                .push(format!("Retrieval did not find the draft for {query}.")),
+            Err(error) => results
+                .issues
+                .push(format!("Retrieval failed for {query}: {error}")),
+        }
+    }
+    Ok(())
+}
+
 // =============================================================================
 // Wizard Checkpoint
 // =============================================================================
@@ -297,55 +629,7 @@ pub enum WizardOutput {
 /// Generate SKILL.md content from a draft (standalone function)
 #[must_use]
 pub fn generate_skill_md(draft: &BrennerSkillDraft) -> String {
-    let mut md = String::new();
-
-    md.push_str(&format!("# {}\n\n", draft.name));
-    md.push_str(&format!("{}\n\n", draft.description));
-
-    if !draft.rules.is_empty() {
-        md.push_str("## Rules\n\n");
-        for rule in &draft.rules {
-            md.push_str(&format!(
-                "### {} (confidence: {:.0}%)\n\n",
-                rule.id,
-                rule.confidence * 100.0
-            ));
-            md.push_str(&format!("{}\n\n", rule.description));
-            if !rule.evidence.is_empty() {
-                md.push_str("**Evidence:**\n");
-                for ev in &rule.evidence {
-                    md.push_str(&format!("- {ev}\n"));
-                }
-                md.push('\n');
-            }
-        }
-    }
-
-    if !draft.examples.is_empty() {
-        md.push_str("## Examples\n\n");
-        for example in &draft.examples {
-            md.push_str(&format!("### {}\n\n", example.title));
-            md.push_str(&format!("**Context:** {}\n\n", example.context));
-            md.push_str(&format!("```\n{}\n```\n\n", example.content));
-        }
-    }
-
-    if !draft.avoid_when.is_empty() {
-        md.push_str("## Avoid When\n\n");
-        for avoid in &draft.avoid_when {
-            md.push_str(&format!("- {avoid}\n"));
-        }
-        md.push('\n');
-    }
-
-    if !draft.calibration.is_empty() {
-        md.push_str("## Calibration Notes\n\n");
-        for cal in &draft.calibration {
-            md.push_str(&format!("- {cal}\n"));
-        }
-    }
-
-    md
+    crate::core::spec_lens::compile_markdown(&draft.to_spec())
 }
 
 // =============================================================================
@@ -361,15 +645,19 @@ pub struct BrennerWizard {
     /// Configuration
     config: BrennerConfig,
     /// Transformer for generalization (lazy initialized)
-    #[allow(dead_code)]
     transformer: Option<SpecificToGeneralTransformer>,
     /// Uncertainty queue for low-confidence items
-    #[allow(dead_code)]
     uncertainty_queue: Option<UncertaintyQueue>,
+    checkpoint_store: Option<checkpoint_store::CheckpointStore>,
+    redact: bool,
+    filter_injections: bool,
+    initial_name: Option<String>,
+    initial_moves: Vec<CognitiveMove>,
+    initial_pitfalls: Vec<String>,
 }
 
 /// Configuration for the Brenner wizard
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BrennerConfig {
     /// Minimum session quality score
     pub min_quality: f32,
@@ -408,7 +696,13 @@ impl BrennerWizard {
             checkpoint,
             config,
             transformer: None,
-            uncertainty_queue: None,
+            uncertainty_queue: Some(UncertaintyQueue::with_defaults()),
+            checkpoint_store: None,
+            redact: true,
+            filter_injections: true,
+            initial_name: None,
+            initial_moves: Vec::new(),
+            initial_pitfalls: Vec::new(),
         }
     }
 
@@ -420,8 +714,155 @@ impl BrennerWizard {
             checkpoint,
             config,
             transformer: None,
-            uncertainty_queue: None,
+            uncertainty_queue: Some(UncertaintyQueue::with_defaults()),
+            checkpoint_store: None,
+            redact: true,
+            filter_injections: true,
+            initial_name: None,
+            initial_moves: Vec::new(),
+            initial_pitfalls: Vec::new(),
         }
+    }
+
+    /// Restore both the working state and the options that governed it.
+    pub fn resume_saved(saved: PersistedWizard, ms_root: PathBuf) -> Result<Self> {
+        saved.validate()?;
+        let mut wizard = Self::resume(saved.checkpoint, saved.config);
+        wizard.redact = saved.redact;
+        wizard.filter_injections = saved.filter_injections;
+        wizard.initial_name = saved.initial_name;
+        if let Some(queue) = &wizard.uncertainty_queue {
+            for item in saved.uncertainties {
+                let _ = queue.enqueue(item);
+            }
+        }
+        wizard.checkpoint_store = Some(checkpoint_store::CheckpointStore {
+            ms_root,
+            context: saved.context,
+        });
+        Ok(wizard)
+    }
+
+    #[must_use]
+    pub fn with_safety_options(mut self, redact: bool, filter_injections: bool) -> Self {
+        self.redact = redact;
+        self.filter_injections = filter_injections;
+        self
+    }
+
+    #[must_use]
+    pub fn with_initial_name(mut self, name: Option<String>) -> Self {
+        self.initial_name = name.map(|name| {
+            if self.redact {
+                crate::security::secret_scanner::redact_secrets(&name)
+            } else {
+                name
+            }
+        });
+        self
+    }
+
+    /// Supply sanitized external candidates before session selection. The caller
+    /// persists these inputs in its application context and restores them on resume;
+    /// once extraction starts, move decisions are part of the wizard checkpoint.
+    pub(crate) fn with_external_seeds(
+        mut self,
+        moves: Vec<CognitiveMove>,
+        pitfalls: Vec<String>,
+    ) -> Self {
+        self.initial_moves = moves;
+        self.initial_pitfalls = pitfalls;
+        self
+    }
+
+    /// Attach durable storage before showing an ID or accepting human decisions.
+    pub fn with_checkpoint_store(
+        mut self,
+        ms_root: PathBuf,
+        context: serde_json::Value,
+    ) -> Result<Self> {
+        self.checkpoint_store = Some(checkpoint_store::CheckpointStore { ms_root, context });
+        self.save_checkpoint()?;
+        Ok(self)
+    }
+
+    /// Save the current state; false means this standalone wizard has no store.
+    pub fn save_checkpoint(&self) -> Result<bool> {
+        let Some(store) = &self.checkpoint_store else {
+            return Ok(false);
+        };
+        PersistedWizard {
+            format_version: PersistedWizard::FORMAT_VERSION,
+            algorithm_version: PersistedWizard::ALGORITHM_VERSION.to_string(),
+            checkpoint: self.checkpoint.clone(),
+            config: self.config.clone(),
+            redact: self.redact,
+            filter_injections: self.filter_injections,
+            initial_name: self.initial_name.clone(),
+            uncertainties: self
+                .uncertainty_queue
+                .as_ref()
+                .map(|queue| queue.list(None))
+                .unwrap_or_default(),
+            context: store.context.clone(),
+        }
+        .save(&store.ms_root)?;
+        Ok(true)
+    }
+
+    /// Pausing retains the current state instead of replacing it with Cancelled.
+    pub fn pause(&self, reason: &str) -> Result<WizardOutput> {
+        let saved = self.save_checkpoint()?;
+        Ok(WizardOutput::Cancelled {
+            reason: reason.to_string(),
+            checkpoint_id: saved.then(|| self.checkpoint.id.clone()),
+        })
+    }
+
+    #[must_use]
+    pub fn output_dir(&self) -> &std::path::Path {
+        &self.config.output_dir
+    }
+
+    #[must_use]
+    pub const fn search_limit(&self) -> usize {
+        self.config.max_sessions
+    }
+
+    #[must_use]
+    pub fn phase_name(&self) -> &'static str {
+        checkpoint_store::phase_name(&self.state)
+    }
+
+    /// Both frontends publish to the configured directory, never the search query.
+    pub fn complete_configured(&mut self) -> Result<WizardOutput> {
+        self.complete(self.config.output_dir.clone())
+    }
+
+    /// Attach a SpecificToGeneralTransformer to this wizard
+    #[must_use]
+    pub fn with_transformer(mut self, transformer: SpecificToGeneralTransformer) -> Self {
+        self.transformer = Some(transformer);
+        self
+    }
+
+    /// Attach a custom `UncertaintyQueue` to this wizard
+    #[must_use]
+    pub fn with_uncertainty_queue(mut self, queue: UncertaintyQueue) -> Self {
+        self.uncertainty_queue = Some(queue);
+        self
+    }
+
+    /// Access the configured `SpecificToGeneralTransformer`, if any
+    #[must_use]
+    pub const fn transformer(&self) -> Option<&SpecificToGeneralTransformer> {
+        self.transformer.as_ref()
+    }
+
+    /// Access the `UncertaintyQueue`, if any
+    #[must_use]
+    pub const fn uncertainty_queue(&self) -> Option<&UncertaintyQueue> {
+        self.uncertainty_queue.as_ref()
     }
 
     /// Get current checkpoint for saving
@@ -447,7 +888,15 @@ impl BrennerWizard {
     // =========================================================================
 
     /// Set session search results
-    pub fn set_session_results(&mut self, new_results: Vec<SessionMatch>) {
+    pub fn set_session_results(&mut self, mut new_results: Vec<SessionMatch>) {
+        if self.redact {
+            for result in &mut new_results {
+                result.snippet = result
+                    .snippet
+                    .as_deref()
+                    .map(crate::security::secret_scanner::redact_secrets);
+            }
+        }
         if let WizardState::SessionSelection {
             ref mut results, ..
         } = self.state
@@ -460,9 +909,14 @@ impl BrennerWizard {
     /// Toggle session selection
     pub fn toggle_session(&mut self, index: usize) {
         if let WizardState::SessionSelection {
-            ref mut selected, ..
+            ref results,
+            ref mut selected,
+            ..
         } = self.state
         {
+            if index >= results.len() {
+                return;
+            }
             if selected.contains(&index) {
                 selected.remove(&index);
             } else {
@@ -475,14 +929,26 @@ impl BrennerWizard {
     /// Confirm session selection and move to extraction
     ///
     /// The caller is responsible for fetching full sessions and scoring them.
-    pub fn confirm_sessions(&mut self, sessions: Vec<SelectedSession>) -> Result<()> {
+    pub fn confirm_sessions(&mut self, mut sessions: Vec<SelectedSession>) -> Result<()> {
         if sessions.is_empty() {
             return Err(MsError::Config("No sessions selected".into()));
         }
 
+        for selected in &mut sessions {
+            selected.session =
+                super::mining::without_tainted_messages(&selected.session, !self.filter_injections);
+            if self.redact {
+                selected.session = super::mining::with_secrets_redacted(&selected.session);
+                selected.match_data.snippet = selected
+                    .match_data
+                    .snippet
+                    .as_deref()
+                    .map(crate::security::secret_scanner::redact_secrets);
+            }
+        }
         self.state = WizardState::MoveExtraction {
             sessions,
-            moves: Vec::new(),
+            moves: self.initial_moves.clone(),
             current_session_idx: 0,
         };
         self.checkpoint.update(self.state.clone());
@@ -490,11 +956,33 @@ impl BrennerWizard {
     }
 
     /// Add an extracted cognitive move
-    pub fn add_move(&mut self, mov: CognitiveMove) {
+    pub fn add_move(&mut self, mut mov: CognitiveMove) {
+        if self.redact {
+            mov.description = crate::security::secret_scanner::redact_secrets(&mov.description);
+            mov.evidence.excerpt =
+                crate::security::secret_scanner::redact_secrets(&mov.evidence.excerpt);
+            mov.evidence.notes = mov
+                .evidence
+                .notes
+                .as_deref()
+                .map(crate::security::secret_scanner::redact_secrets);
+        }
         if let WizardState::MoveExtraction { ref mut moves, .. } = self.state {
             moves.push(mov);
             self.checkpoint.update(self.state.clone());
         }
+    }
+
+    /// Remove an extracted cognitive move by index
+    pub fn remove_move(&mut self, index: usize) -> Option<CognitiveMove> {
+        if let WizardState::MoveExtraction { ref mut moves, .. } = self.state {
+            if index < moves.len() {
+                let removed = moves.remove(index);
+                self.checkpoint.update(self.state.clone());
+                return Some(removed);
+            }
+        }
+        None
     }
 
     /// Move to next session in extraction
@@ -543,7 +1031,12 @@ impl BrennerWizard {
     }
 
     /// Review a move in the guard phase
-    pub fn review_move(&mut self, decision: MoveDecision) -> Result<()> {
+    pub fn review_move(&mut self, mut decision: MoveDecision) -> Result<()> {
+        if self.redact {
+            if let MoveDecision::Flagged { reason } = &mut decision {
+                *reason = crate::security::secret_scanner::redact_secrets(reason);
+            }
+        }
         if let WizardState::ThirdAlternativeGuard {
             ref mut moves,
             ref flagged_indices,
@@ -552,8 +1045,56 @@ impl BrennerWizard {
         {
             if let Some(&move_idx) = flagged_indices.get(*current_idx) {
                 if let Some(mov) = moves.get_mut(move_idx) {
+                    let is_needs_evidence = matches!(decision, MoveDecision::NeedsEvidence);
                     mov.decision = Some(decision);
                     mov.reviewed = true;
+                    // External seeds have no CASS location. Keep a request for
+                    // more evidence in calibration instead of inventing a mined
+                    // command and a session reference for the uncertainty queue.
+                    if is_needs_evidence && !mov.evidence.session_id.is_empty() {
+                        if let Some(ref queue) = self.uncertainty_queue {
+                            let pat = super::mining::ExtractedPattern {
+                                id: mov.id.clone(),
+                                pattern_type: super::mining::PatternType::CommandPattern {
+                                    commands: vec![mov.description.clone()],
+                                    frequency: 1,
+                                    contexts: Vec::new(),
+                                },
+                                evidence: vec![super::mining::EvidenceRef {
+                                    session_id: mov.evidence.session_id.clone(),
+                                    message_indices: mov.evidence.message_indices.clone(),
+                                    relevance: mov.confidence,
+                                    snippet: Some(mov.evidence.excerpt.clone()),
+                                }],
+                                confidence: mov.confidence,
+                                frequency: 1,
+                                tags: vec![format!("{:?}", mov.tag).to_lowercase()],
+                                description: Some(mov.description.clone()),
+                                taint_label: None,
+                            };
+                            let item = super::uncertainty::UncertaintyItem {
+                                id: format!("unc-{}", mov.id),
+                                pattern_candidate: pat,
+                                reason:
+                                    super::uncertainty::UncertaintyReason::InsufficientInstances {
+                                        have: 1,
+                                        need: 3,
+                                        variance: (1.0 - mov.confidence).clamp(0.0, 1.0),
+                                    },
+                                confidence: mov.confidence,
+                                threshold: self.config.min_confidence,
+                                suggested_queries: Vec::new(),
+                                status: super::uncertainty::UncertaintyStatus::Pending,
+                                created_at: Utc::now(),
+                                updated_at: Utc::now(),
+                                attempts: Vec::new(),
+                                critique: None,
+                                source_instance: None,
+                                cluster_info: None,
+                            };
+                            let _ = queue.enqueue(item);
+                        }
+                    }
                 }
             }
             self.checkpoint.update(self.state.clone());
@@ -587,62 +1128,41 @@ impl BrennerWizard {
             _ => return Err(MsError::Config("Not in guard state".into())),
         };
 
-        // Filter to accepted moves
-        let accepted_moves: Vec<CognitiveMove> = moves
-            .into_iter()
-            .filter(|m| {
-                matches!(
-                    m.decision,
-                    Some(MoveDecision::Accept | MoveDecision::NeedsEvidence) | None
-                )
-            })
-            .collect();
-
-        // Build initial skill draft
-        let draft = self.build_skill_draft(&accepted_moves);
-
-        self.state = WizardState::SkillFormalization {
-            moves: accepted_moves,
-            draft,
-        };
+        let draft = self.build_skill_draft(&moves);
+        self.state = WizardState::SkillFormalization { moves, draft };
         self.checkpoint.update(self.state.clone());
         Ok(())
     }
 
     /// Build a skill draft from moves
     fn build_skill_draft(&self, moves: &[CognitiveMove]) -> BrennerSkillDraft {
-        let rules: Vec<SkillRule> = moves
-            .iter()
-            .filter(|m| {
-                matches!(
-                    m.tag,
-                    CognitiveMoveTag::InnerTruth
-                        | CognitiveMoveTag::MaterializationInstinct
-                        | CognitiveMoveTag::HypothesisSlate
-                )
-            })
-            .map(|m| SkillRule {
-                id: m.id.clone(),
-                description: m.description.clone(),
-                evidence: vec![m.evidence.excerpt.clone()],
-                confidence: m.confidence,
-            })
-            .collect();
-
-        let avoid_when: Vec<String> = moves
-            .iter()
-            .filter(|m| matches!(m.decision, Some(MoveDecision::Flagged { .. })))
-            .map(|m| {
-                if let Some(MoveDecision::Flagged { reason }) = &m.decision {
-                    format!("{}: {}", m.description, reason)
-                } else {
-                    m.description.clone()
+        let mut rules = Vec::new();
+        let mut avoid_when = self.initial_pitfalls.clone();
+        let mut calibration = Vec::new();
+        for mov in moves {
+            match &mov.decision {
+                Some(MoveDecision::Accept) => rules.push(SkillRule {
+                    id: mov.id.clone(),
+                    description: mov.description.clone(),
+                    evidence: vec![mov.evidence.excerpt.clone()],
+                    source: RuleSource::from_move(&mov.evidence),
+                    confidence: mov.confidence,
+                }),
+                Some(MoveDecision::Flagged { reason }) => {
+                    avoid_when.push(format!("{}: {reason}", mov.description));
                 }
-            })
-            .collect();
+                Some(MoveDecision::NeedsEvidence) => {
+                    calibration.push(format!("Needs more evidence: {}", mov.description));
+                }
+                Some(MoveDecision::Reject) | None => {}
+            }
+        }
 
         BrennerSkillDraft {
-            name: self.checkpoint.query.clone(),
+            name: self
+                .initial_name
+                .clone()
+                .unwrap_or_else(|| self.checkpoint.query.clone()),
             description: format!(
                 "Skill extracted using Brenner method from query: {}",
                 self.checkpoint.query
@@ -650,13 +1170,16 @@ impl BrennerWizard {
             rules,
             examples: Vec::new(),
             avoid_when,
-            calibration: Vec::new(),
+            calibration,
             validation: None,
         }
     }
 
     /// Update the skill draft
-    pub fn update_draft(&mut self, draft: BrennerSkillDraft) {
+    pub fn update_draft(&mut self, mut draft: BrennerSkillDraft) {
+        if self.redact {
+            redact_draft(&mut draft);
+        }
         if let WizardState::SkillFormalization {
             draft: ref mut d, ..
         } = self.state
@@ -681,6 +1204,18 @@ impl BrennerWizard {
         Ok(())
     }
 
+    /// Run and persist the shared checks for the current draft.
+    pub fn run_materialization_test(&mut self) -> Result<TestResults> {
+        let draft = match &self.state {
+            WizardState::MaterializationTest { draft, .. } => draft,
+            _ => return Err(MsError::Config("Not in materialization test state".into())),
+        };
+        let results = materialization_test(draft, &self.checkpoint.query);
+        self.set_test_results(results.clone());
+        self.save_checkpoint()?;
+        Ok(results)
+    }
+
     /// Set test results
     pub fn set_test_results(&mut self, results: TestResults) {
         if let WizardState::MaterializationTest {
@@ -695,12 +1230,20 @@ impl BrennerWizard {
 
     /// Complete the wizard
     pub fn complete(&mut self, output_dir: PathBuf) -> Result<WizardOutput> {
-        let draft = match &self.state {
+        if self.checkpoint_store.is_some() && output_dir != self.config.output_dir {
+            return Err(MsError::Config(
+                "Wizard output directory differs from its saved configuration".into(),
+            ));
+        }
+        let mut draft = match &self.state {
             WizardState::MaterializationTest { draft, .. } => draft.clone(),
             WizardState::SkillFormalization { draft, .. } => draft.clone(),
             _ => return Err(MsError::Config("Not ready to complete".into())),
         };
 
+        if self.redact {
+            redact_draft(&mut draft);
+        }
         let skill_path = output_dir.join("SKILL.md");
         let manifest_path = output_dir.join("mining-manifest.json");
         let calibration_path = output_dir.join("calibration.md");
@@ -713,7 +1256,8 @@ impl BrennerWizard {
         };
         self.checkpoint.update(self.state.clone());
 
-        // Generate manifest JSON
+        // Persist the complete draft before the caller attempts any output writes.
+        self.save_checkpoint()?;
         let manifest_json = self.generate_manifest()?;
 
         Ok(WizardOutput::Success {
@@ -734,7 +1278,10 @@ impl BrennerWizard {
     }
 
     /// Return to formalization from materialization test
-    pub fn return_to_formalization(&mut self, draft: BrennerSkillDraft) {
+    pub fn return_to_formalization(&mut self, mut draft: BrennerSkillDraft) {
+        if self.redact {
+            redact_draft(&mut draft);
+        }
         self.state = WizardState::SkillFormalization {
             moves: Vec::new(),
             draft,
@@ -765,6 +1312,28 @@ impl BrennerWizard {
     }
 }
 
+fn redact_draft(draft: &mut BrennerSkillDraft) {
+    use crate::security::secret_scanner::redact_secrets;
+    draft.name = redact_secrets(&draft.name);
+    draft.description = redact_secrets(&draft.description);
+    for rule in &mut draft.rules {
+        rule.description = redact_secrets(&rule.description);
+        rule.evidence
+            .iter_mut()
+            .for_each(|text| *text = redact_secrets(text));
+    }
+    for example in &mut draft.examples {
+        example.title = redact_secrets(&example.title);
+        example.context = redact_secrets(&example.context);
+        example.content = redact_secrets(&example.content);
+    }
+    draft
+        .avoid_when
+        .iter_mut()
+        .chain(draft.calibration.iter_mut())
+        .for_each(|text| *text = redact_secrets(text));
+}
+
 // =============================================================================
 // Interactive Runner
 // =============================================================================
@@ -778,7 +1347,25 @@ pub fn run_interactive(
     let stdin = io::stdin();
     let mut stdout = io::stdout();
 
+    let mut searched_once = false;
+
     loop {
+        if !searched_once {
+            if let WizardState::SessionSelection { query, results, .. } = wizard.state() {
+                if results.is_empty() {
+                    let query_str = query.clone();
+                    let max_sessions = wizard.config.max_sessions;
+                    if let Ok(found) = client.search(&query_str, max_sessions) {
+                        if !found.is_empty() {
+                            wizard.set_session_results(found);
+                        }
+                    }
+                }
+            }
+            searched_once = true;
+        }
+
+        wizard.save_checkpoint()?;
         match wizard.state() {
             WizardState::SessionSelection {
                 query,
@@ -792,8 +1379,16 @@ pub fn run_interactive(
 
                 if results.is_empty() {
                     println!("\nSearching for sessions...");
-                    // In real impl, search via client
-                    println!("(Simulated: no sessions found - enter 'd' to use demo data)");
+                    println!("(No CASS sessions found - enter 'd' to use demo data)");
+                } else {
+                    println!("\nSessions:");
+                    for (idx, item) in results.iter().enumerate() {
+                        let mark = if selected.contains(&idx) { "x" } else { " " };
+                        println!(
+                            "  [{mark}] {idx}: {} (score: {:.2})",
+                            item.session_id, item.score
+                        );
+                    }
                 }
 
                 println!("\nSelected: {} sessions", selected.len());
@@ -805,20 +1400,21 @@ pub fn run_interactive(
                 stdout.flush()?;
 
                 let mut input = String::new();
-                stdin.lock().read_line(&mut input)?;
+                if stdin.lock().read_line(&mut input)? == 0 {
+                    return wizard.pause("Input closed");
+                }
                 let input = input.trim();
 
                 match input {
                     "q" => {
-                        wizard.cancel("User cancelled");
-                        break;
+                        return wizard.pause("User paused");
                     }
                     "c" => {
                         // Build Vec<SelectedSession> from selected indices
                         let mut sessions = Vec::new();
                         for &idx in selected {
                             if let Some(match_data) = results.get(idx) {
-                                match client.get_session(&match_data.session_id) {
+                                match client.get_session(&match_data.path) {
                                     Ok(session) => {
                                         let quality = quality_scorer.score(&session);
                                         sessions.push(SelectedSession {
@@ -904,7 +1500,18 @@ pub fn run_interactive(
                 }
 
                 println!("\nCommands:");
-                println!("  a [tag] [description] - add move");
+                if let Some(session) = sessions.get(*current_session_idx) {
+                    println!("Source messages (first is the default):");
+                    for msg in session.evidence_messages() {
+                        println!(
+                            "  @{} [{}] {}",
+                            msg.index,
+                            msg.role,
+                            crate::utils::format::truncate_string(msg.content.trim(), 100)
+                        );
+                    }
+                }
+                println!("  a TAG [@MESSAGE] DESCRIPTION - add move citing a source message");
                 println!("  n - next session");
                 println!("  f - finish extraction");
                 println!("  q - quit wizard");
@@ -912,13 +1519,14 @@ pub fn run_interactive(
                 stdout.flush()?;
 
                 let mut input = String::new();
-                stdin.lock().read_line(&mut input)?;
+                if stdin.lock().read_line(&mut input)? == 0 {
+                    return wizard.pause("Input closed");
+                }
                 let input = input.trim();
 
                 match input.split_whitespace().next() {
                     Some("q") => {
-                        wizard.cancel("User cancelled");
-                        break;
+                        return wizard.pause("User paused");
                     }
                     Some("n") => {
                         if !wizard.next_session() {
@@ -937,19 +1545,38 @@ pub fn run_interactive(
                             let tag_idx: usize = parts[1].parse().unwrap_or(0);
                             if tag_idx > 0 && tag_idx <= CognitiveMoveTag::all().len() {
                                 let tag = CognitiveMoveTag::all()[tag_idx - 1];
-                                let session = sessions.get(*current_session_idx);
+                                let Some(session) = sessions.get(*current_session_idx) else {
+                                    continue;
+                                };
+                                let rest = parts[2].trim();
+                                let (message, description) =
+                                    if let Some(selector) = rest.strip_prefix('@') {
+                                        let (index, description) = selector
+                                            .split_once(char::is_whitespace)
+                                            .unwrap_or((selector, ""));
+                                        let index = index.parse::<usize>().ok();
+                                        (
+                                            session
+                                                .evidence_messages()
+                                                .find(|msg| Some(msg.index) == index),
+                                            description.trim(),
+                                        )
+                                    } else {
+                                        (session.evidence_messages().next(), rest)
+                                    };
+                                let Some(message) = message else {
+                                    println!("Choose a listed source message.");
+                                    continue;
+                                };
+                                if description.is_empty() {
+                                    println!("Enter a move description.");
+                                    continue;
+                                }
                                 let mov = CognitiveMove {
                                     id: Uuid::new_v4().to_string(),
                                     tag,
-                                    description: parts[2].to_string(),
-                                    evidence: MoveEvidence {
-                                        session_id: session
-                                            .map(|s| s.session.id.clone())
-                                            .unwrap_or_default(),
-                                        message_indices: vec![],
-                                        excerpt: "...".to_string(),
-                                        notes: None,
-                                    },
+                                    description: description.to_string(),
+                                    evidence: session.evidence_for(message),
                                     confidence: 0.7,
                                     reviewed: true,
                                     decision: Some(MoveDecision::Accept),
@@ -1010,13 +1637,14 @@ pub fn run_interactive(
                 stdout.flush()?;
 
                 let mut input = String::new();
-                stdin.lock().read_line(&mut input)?;
+                if stdin.lock().read_line(&mut input)? == 0 {
+                    return wizard.pause("Input closed");
+                }
                 let input = input.trim();
 
                 match input.split_whitespace().next() {
                     Some("q") => {
-                        wizard.cancel("User cancelled");
-                        break;
+                        return wizard.pause("User paused");
                     }
                     Some("y") => {
                         wizard.review_move(MoveDecision::Accept)?;
@@ -1070,6 +1698,9 @@ pub fn run_interactive(
                 println!("--- END PREVIEW ---");
 
                 println!("\nCommands:");
+                println!("  n [name] - rename draft skill");
+                println!("  d [desc] - update draft description");
+                println!("  k [note] - add calibration note");
                 println!("  t - run materialization test");
                 println!("  c - complete and save");
                 println!("  q - quit wizard");
@@ -1077,20 +1708,39 @@ pub fn run_interactive(
                 stdout.flush()?;
 
                 let mut input = String::new();
-                stdin.lock().read_line(&mut input)?;
+                if stdin.lock().read_line(&mut input)? == 0 {
+                    return wizard.pause("Input closed");
+                }
                 let input = input.trim();
 
                 match input {
                     "q" => {
-                        wizard.cancel("User cancelled");
-                        break;
+                        return wizard.pause("User paused");
                     }
                     "t" => {
                         wizard.start_test()?;
                     }
                     "c" => {
-                        let output = wizard.complete(wizard.config.output_dir.clone())?;
+                        let output = wizard.complete_configured()?;
                         return Ok(output);
+                    }
+                    cmd if cmd.starts_with("n ") => {
+                        let mut updated = draft.clone();
+                        updated.name = cmd.trim_start_matches("n ").trim().to_string();
+                        wizard.update_draft(updated);
+                    }
+                    cmd if cmd.starts_with("d ") => {
+                        let mut updated = draft.clone();
+                        updated.description = cmd.trim_start_matches("d ").trim().to_string();
+                        wizard.update_draft(updated);
+                    }
+                    cmd if cmd.starts_with("k ") => {
+                        let mut updated = draft.clone();
+                        let note = cmd.trim_start_matches("k ").trim().to_string();
+                        if !note.is_empty() {
+                            updated.calibration.push(note);
+                            wizard.update_draft(updated);
+                        }
                     }
                     _ => println!("Unknown command"),
                 }
@@ -1103,36 +1753,14 @@ pub fn run_interactive(
                 // Extract data first to avoid borrow issues
                 let draft_clone = draft.clone();
                 let draft_name = draft_clone.name.clone();
-                let rules_len = draft_clone.rules.len();
 
                 println!("\n{}", "=".repeat(60));
                 println!("BRENNER WIZARD - Materialization Test");
                 println!("{}", "=".repeat(60));
+                println!("\nRunning checks for: {draft_name}");
 
-                println!("\nRunning tests for: {draft_name}");
-
-                // Simulate test
-                let results = TestResults {
-                    retrieval_tests_passed: rules_len,
-                    retrieval_tests_total: rules_len,
-                    validation_passed: true,
-                    issues: Vec::new(),
-                };
-                wizard.set_test_results(results.clone());
-
-                println!("\nResults:");
-                println!(
-                    "  Retrieval: {}/{}",
-                    results.retrieval_tests_passed, results.retrieval_tests_total
-                );
-                println!(
-                    "  Validation: {}",
-                    if results.validation_passed {
-                        "PASSED"
-                    } else {
-                        "FAILED"
-                    }
-                );
+                let results = wizard.run_materialization_test()?;
+                println!("\n{}", results.report());
 
                 println!("\nCommands:");
                 println!("  c - complete and save");
@@ -1142,16 +1770,17 @@ pub fn run_interactive(
                 stdout.flush()?;
 
                 let mut input = String::new();
-                stdin.lock().read_line(&mut input)?;
+                if stdin.lock().read_line(&mut input)? == 0 {
+                    return wizard.pause("Input closed");
+                }
                 let input = input.trim();
 
                 match input {
                     "q" => {
-                        wizard.cancel("User cancelled");
-                        break;
+                        return wizard.pause("User paused");
                     }
                     "c" => {
-                        let output = wizard.complete(wizard.config.output_dir.clone())?;
+                        let output = wizard.complete_configured()?;
                         return Ok(output);
                     }
                     "r" => {
@@ -1191,16 +1820,140 @@ pub fn run_interactive(
             }
         }
     }
-
-    Ok(WizardOutput::Cancelled {
-        reason: "Wizard loop exited".to_string(),
-        checkpoint_id: Some(wizard.checkpoint.id.clone()),
-    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn materialization_draft() -> BrennerSkillDraft {
+        BrennerSkillDraft {
+            name: "Deployment checks".into(),
+            description: "Validate staging deployment before releasing production changes.".into(),
+            rules: vec![SkillRule {
+                id: "reviewed-staging-rule".into(),
+                description: "Run staging smoke checks before deploying.".into(),
+                evidence: vec!["Staging checks caught the regression before deployment.".into()],
+                source: Some(RuleSource {
+                    session_id: "source-session".into(),
+                    message_range: (4, 4),
+                }),
+                confidence: 0.9,
+            }],
+            examples: Vec::new(),
+            avoid_when: Vec::new(),
+            calibration: Vec::new(),
+            validation: None,
+        }
+    }
+
+    #[test]
+    fn materialization_retrieves_the_canonical_draft_and_reports_real_misses() {
+        let draft = materialization_draft();
+        let found = materialization_test(&draft, "staging:");
+        assert!(found.validation_passed, "{:?}", found.issues);
+        assert_eq!(found.retrieval_tests_total, 1);
+        assert_eq!(found.retrieval_tests_passed, 1);
+
+        let missed = materialization_test(&draft, "quasar");
+        assert!(missed.validation_passed, "{:?}", missed.issues);
+        assert_eq!(missed.retrieval_tests_total, 1);
+        assert_eq!(missed.retrieval_tests_passed, 0);
+        assert!(missed.issues.iter().any(|issue| issue.contains("quasar")));
+    }
+
+    #[test]
+    fn materialization_fails_on_invalid_conditions_and_duplicate_rule_ids() {
+        let mut draft = materialization_draft();
+        draft.rules[0].description = "::: if file:release.flag :::\nIncomplete scope".into();
+        let invalid_scope = materialization_test(&draft, "release");
+        assert!(!invalid_scope.validation_passed);
+        assert_eq!(invalid_scope.retrieval_tests_total, 0);
+        assert!(
+            invalid_scope
+                .issues
+                .iter()
+                .any(|issue| issue.starts_with("Canonical spec:"))
+        );
+
+        let mut duplicate = materialization_draft();
+        duplicate.rules.push(duplicate.rules[0].clone());
+        let duplicate_ids = materialization_test(&duplicate, "staging");
+        assert!(!duplicate_ids.validation_passed);
+        assert!(
+            duplicate_ids
+                .issues
+                .iter()
+                .any(|issue| issue.contains("Duplicate block ID"))
+        );
+    }
+
+    #[test]
+    fn materialization_does_not_count_empty_rules_or_wildcards_as_retrieval() {
+        let mut draft = materialization_draft();
+        draft.rules[0].description = "   ".into();
+        let empty_rule = materialization_test(&draft, "staging");
+        assert!(!empty_rule.validation_passed);
+        assert_eq!(empty_rule.retrieval_tests_total, 0);
+
+        let no_query = materialization_test(&materialization_draft(), "*");
+        assert!(no_query.validation_passed, "{:?}", no_query.issues);
+        assert_eq!(no_query.retrieval_tests_total, 0);
+        assert!(no_query.report().contains("retrieval: not run"));
+    }
+
+    #[test]
+    fn materialization_results_survive_checkpoint_resume() {
+        let root = tempfile::tempdir().unwrap();
+        let checkpoint = WizardCheckpoint::new(
+            "quasar",
+            WizardState::MaterializationTest {
+                draft: materialization_draft(),
+                test_results: None,
+            },
+        );
+        let id = checkpoint.id.clone();
+        let mut wizard = BrennerWizard::resume(
+            checkpoint,
+            BrennerConfig {
+                output_dir: root.path().join("published"),
+                ..BrennerConfig::default()
+            },
+        )
+        .with_checkpoint_store(root.path().to_path_buf(), serde_json::json!({}))
+        .unwrap();
+        wizard.run_materialization_test().unwrap();
+        let envelope = crate::core::recovery::Checkpoint::load(root.path(), &id)
+            .unwrap()
+            .unwrap();
+        let saved = PersistedWizard::load(&envelope).unwrap();
+        let resumed = BrennerWizard::resume_saved(saved, root.path().to_path_buf()).unwrap();
+        match resumed.state() {
+            WizardState::MaterializationTest {
+                test_results: Some(results),
+                ..
+            } => {
+                assert_eq!(results.retrieval_tests_total, 1);
+                assert_eq!(results.retrieval_tests_passed, 0);
+                assert!(results.issues.iter().any(|issue| issue.contains("quasar")));
+            }
+            other => panic!("expected saved materialization results, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn guided_preview_uses_the_published_canonical_spec_and_preserves_evidence_ids() {
+        let draft = materialization_draft();
+        let spec = draft.to_spec();
+        assert_eq!(spec.sections[0].blocks[0].id, "reviewed-staging-rule");
+        assert_eq!(
+            generate_skill_md(&draft),
+            crate::core::spec_lens::compile_markdown(&spec)
+        );
+        let reparsed = crate::core::spec_lens::parse_markdown(&generate_skill_md(&draft)).unwrap();
+        assert_eq!(reparsed.metadata.id, "deployment-checks");
+        assert_eq!(reparsed.metadata.tags, ["brenner-mined"]);
+    }
 
     #[test]
     fn test_wizard_creation() {
@@ -1240,6 +1993,7 @@ mod tests {
                 id: "rule-1".to_string(),
                 description: "Always test your code".to_string(),
                 evidence: vec!["Session showed testing".to_string()],
+                source: None,
                 confidence: 0.9,
             }],
             examples: vec![],
@@ -1250,7 +2004,116 @@ mod tests {
 
         let md = wizard.generate_skill_md(&draft);
         assert!(md.contains("Test Skill"));
-        assert!(md.contains("rule-1"));
+        assert_eq!(draft.to_spec().sections[0].blocks[0].id, "rule-1");
+        assert!(md.contains("Always test your code"));
         assert!(md.contains("Avoid When"));
+    }
+
+    #[test]
+    fn formalization_preserves_review_decisions_across_cognitive_tags() {
+        let mut wizard = BrennerWizard::new("review", BrennerConfig::default());
+        let make_move = |id: &str, tag, decision| CognitiveMove {
+            id: id.to_string(),
+            tag,
+            description: id.to_string(),
+            evidence: MoveEvidence {
+                session_id: "source".into(),
+                message_indices: vec![5],
+                excerpt: "Source excerpt".into(),
+                notes: None,
+            },
+            confidence: 0.7,
+            reviewed: true,
+            decision,
+        };
+        let mut moves: Vec<_> = CognitiveMoveTag::all()
+            .iter()
+            .map(|&tag| make_move(&format!("{tag:?}"), tag, Some(MoveDecision::Accept)))
+            .collect();
+        let tag = CognitiveMoveTag::InnerTruth;
+        moves.extend([
+            make_move(
+                "Flagged move",
+                tag,
+                Some(MoveDecision::Flagged {
+                    reason: "Only works offline".into(),
+                }),
+            ),
+            make_move("Tentative move", tag, Some(MoveDecision::NeedsEvidence)),
+            make_move("Rejected move", tag, Some(MoveDecision::Reject)),
+            make_move("Skipped move", tag, None),
+        ]);
+        wizard.state = WizardState::ThirdAlternativeGuard {
+            moves,
+            flagged_indices: vec![],
+            current_idx: 0,
+        };
+        wizard.finish_guard().unwrap();
+        let WizardState::SkillFormalization { draft, .. } = wizard.state() else {
+            panic!("expected a draft");
+        };
+        let expected: Vec<_> = CognitiveMoveTag::all()
+            .iter()
+            .map(|tag| format!("{tag:?}"))
+            .collect();
+        assert_eq!(
+            draft
+                .rules
+                .iter()
+                .map(|rule| rule.id.clone())
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(draft.avoid_when, ["Flagged move: Only works offline"]);
+        assert_eq!(draft.calibration, ["Needs more evidence: Tentative move"]);
+    }
+
+    #[test]
+    fn test_review_move_needs_evidence_enqueues_uncertainty() {
+        let mut wizard = BrennerWizard::new("test", BrennerConfig::default());
+        let session = super::super::client::Session {
+            id: "s1".to_string(),
+            path: "/tmp/s1.jsonl".to_string(),
+            messages: Vec::new(),
+            metadata: Default::default(),
+            content_hash: "h1".to_string(),
+        };
+        let quality = super::super::quality::QualityScorer::with_defaults().score(&session);
+        wizard
+            .confirm_sessions(vec![SelectedSession {
+                match_data: super::super::client::SessionMatch {
+                    session_id: "s1".to_string(),
+                    path: "/tmp/s1.jsonl".to_string(),
+                    score: 0.9,
+                    snippet: None,
+                    content_hash: None,
+                    project: None,
+                    timestamp: None,
+                },
+                session,
+                quality,
+                confirmed: true,
+            }])
+            .unwrap();
+        wizard.add_move(CognitiveMove {
+            id: "move-low".to_string(),
+            tag: CognitiveMoveTag::InnerTruth,
+            description: "Check error context".to_string(),
+            evidence: MoveEvidence {
+                session_id: "s1".to_string(),
+                message_indices: vec![0],
+                excerpt: "context excerpt".to_string(),
+                notes: None,
+            },
+            confidence: 0.4,
+            reviewed: false,
+            decision: None,
+        });
+        wizard.finish_extraction().unwrap();
+        wizard.review_move(MoveDecision::NeedsEvidence).unwrap();
+
+        let queue = wizard.uncertainty_queue().expect("queue initialized");
+        assert_eq!(queue.len(), 1);
+        assert!(queue.get("unc-move-low").is_some());
     }
 }

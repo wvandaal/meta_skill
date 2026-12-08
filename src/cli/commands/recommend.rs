@@ -75,6 +75,7 @@ pub struct TuneArgs {
 }
 
 pub fn run(ctx: &AppContext, args: &RecommendArgs) -> Result<()> {
+    let _guard = crate::suggestions::learning::LearningGuard::acquire(ctx)?;
     match &args.command {
         RecommendCommand::Stats(args) => stats(ctx, args),
         RecommendCommand::History(args) => history(ctx, args),
@@ -83,12 +84,12 @@ pub fn run(ctx: &AppContext, args: &RecommendArgs) -> Result<()> {
 }
 
 fn stats(ctx: &AppContext, args: &StatsArgs) -> Result<()> {
-    let bandit_path = default_bandit_path();
-    let history_path = UserHistory::default_path();
+    let bandit_path = bandit_path(&ctx.ms_root);
+    let history_path = ctx.ms_root.join("ms.db");
 
     let bandit = ContextualBandit::load(&bandit_path)
         .unwrap_or_else(|_| ContextualBandit::with_feature_dim(FEATURE_DIM));
-    let user_history = UserHistory::load(&history_path);
+    let user_history = UserHistory::from_database(&ctx.db)?;
 
     if ctx.output_format != OutputFormat::Human {
         let mut skills_data: Vec<serde_json::Value> = Vec::new();
@@ -174,23 +175,19 @@ fn stats(ctx: &AppContext, args: &StatsArgs) -> Result<()> {
 }
 
 fn history(ctx: &AppContext, args: &HistoryArgs) -> Result<()> {
-    let history_path = UserHistory::default_path();
-    let user_history = UserHistory::load(&history_path);
+    let user_history = UserHistory::from_database(&ctx.db)?;
+    let mut entries: Vec<_> = user_history
+        .skill_load_counts
+        .iter()
+        .filter(|(id, _)| args.skill.as_ref().is_none_or(|filter| id.contains(filter)))
+        .collect();
+    entries.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
+    entries.truncate(args.limit);
 
     if ctx.output_format != OutputFormat::Human {
         let mut records: Vec<serde_json::Value> = Vec::new();
 
-        let mut entries: Vec<_> = user_history.skill_load_counts.iter().collect();
-        // Sort by count descending
-        entries.sort_by(|a, b| b.1.cmp(a.1));
-
-        for (skill_id, count) in entries.iter().take(args.limit) {
-            if let Some(ref filter) = args.skill {
-                if !skill_id.contains(filter) {
-                    continue;
-                }
-            }
-
+        for (skill_id, count) in &entries {
             let last_load = user_history
                 .skill_last_load
                 .get(*skill_id)
@@ -217,8 +214,9 @@ fn history(ctx: &AppContext, args: &HistoryArgs) -> Result<()> {
         println!("{}", "No recommendation history yet.".dimmed());
         println!();
         println!(
-            "Use {} to get skill suggestions and build history.",
-            "ms suggest".cyan()
+            "Use {} or {} to load skills and build history.",
+            "ms load <skill>".cyan(),
+            "ms suggest --load".cyan()
         );
         return Ok(());
     }
@@ -227,9 +225,6 @@ fn history(ctx: &AppContext, args: &HistoryArgs) -> Result<()> {
     layout.title("Recommendation History");
     layout.kv("Total loads", &user_history.total_skill_loads.to_string());
     layout.blank();
-
-    let mut entries: Vec<_> = user_history.skill_load_counts.iter().collect();
-    entries.sort_by(|a, b| b.1.cmp(a.1));
 
     println!(
         "{:40} {:>8} {:>10} {:>8}",
@@ -240,18 +235,7 @@ fn history(ctx: &AppContext, args: &HistoryArgs) -> Result<()> {
     );
     println!("{}", "─".repeat(70).dimmed());
 
-    let mut shown = 0;
     for (skill_id, count) in entries {
-        if let Some(ref filter) = args.skill {
-            if !skill_id.contains(filter) {
-                continue;
-            }
-        }
-
-        if shown >= args.limit {
-            break;
-        }
-
         let frequency = user_history.skill_frequency(skill_id);
         let recency = user_history.skill_recency(skill_id);
 
@@ -262,14 +246,19 @@ fn history(ctx: &AppContext, args: &HistoryArgs) -> Result<()> {
             frequency * 100.0,
             recency
         );
-        shown += 1;
     }
 
     Ok(())
 }
 
 fn tune(ctx: &AppContext, args: &TuneArgs) -> Result<()> {
-    let bandit_path = default_bandit_path();
+    let bandit_path = bandit_path(&ctx.ms_root);
+
+    if args.show && (args.reset || args.exploration.is_some() || args.learning_rate.is_some()) {
+        return Err(crate::error::MsError::ValidationFailed(
+            "--show cannot be combined with --reset, --exploration, or --learning-rate".to_string(),
+        ));
+    }
 
     if args.reset {
         let bandit = ContextualBandit::with_feature_dim(FEATURE_DIM);
@@ -301,20 +290,22 @@ fn tune(ctx: &AppContext, args: &TuneArgs) -> Result<()> {
 
     let mut changed = false;
 
-    if let Some(exploration) = args.exploration {
-        let clamped = exploration.clamp(0.0, 1.0);
-        bandit.set_exploration_rate(clamped);
-        changed = true;
-    }
+    if !args.show {
+        if let Some(exploration) = args.exploration {
+            let clamped = exploration.clamp(0.0, 1.0);
+            bandit.set_exploration_rate(clamped);
+            changed = true;
+        }
 
-    if let Some(learning_rate) = args.learning_rate {
-        let clamped = learning_rate.clamp(0.0, 1.0);
-        bandit.set_learning_rate(clamped);
-        changed = true;
-    }
+        if let Some(learning_rate) = args.learning_rate {
+            let clamped = learning_rate.clamp(0.0, 1.0);
+            bandit.set_learning_rate(clamped);
+            changed = true;
+        }
 
-    if changed {
-        bandit.save(&bandit_path)?;
+        if changed {
+            bandit.save(&bandit_path)?;
+        }
     }
 
     // Show current settings
@@ -324,6 +315,7 @@ fn tune(ctx: &AppContext, args: &TuneArgs) -> Result<()> {
         let payload = serde_json::json!({
             "status": "ok",
             "changed": changed,
+            "show_only": args.show,
             "config": config,
         });
         return emit_json(&payload);
@@ -368,9 +360,8 @@ fn tune(ctx: &AppContext, args: &TuneArgs) -> Result<()> {
     Ok(())
 }
 
-fn default_bandit_path() -> PathBuf {
-    let base = dirs::data_dir().unwrap_or_else(|| PathBuf::from("."));
-    base.join("ms").join("contextual_bandit.json")
+fn bandit_path(ms_root: &std::path::Path) -> PathBuf {
+    ms_root.join("contextual_bandit.json")
 }
 
 #[cfg(test)]
@@ -487,5 +478,12 @@ mod tests {
             }
             _ => panic!("expected tune command"),
         }
+    }
+
+    #[test]
+    fn test_bandit_path_uses_ms_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = bandit_path(tmp.path());
+        assert_eq!(p, tmp.path().join("contextual_bandit.json"));
     }
 }

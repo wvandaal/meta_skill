@@ -9,9 +9,101 @@ use std::collections::HashMap;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::suggestions::bandit::ContextualBandit;
 use crate::suggestions::bandit::features::ContextFeatures;
 use crate::suggestions::bandit::rewards::SkillFeedback;
+use crate::suggestions::bandit::{
+    ContextualBandit, Reward, SignalBandit, SignalType, SuggestionContext,
+};
+
+/// The context in which a recommendation was shown or a skill was loaded.
+/// Feedback can arrive from another directory or much later, so learning must
+/// use this snapshot rather than recapturing the environment at feedback time.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FeedbackContext {
+    pub features: ContextFeatures,
+    pub signals: SuggestionContext,
+}
+
+/// The signals that actually contributed to one displayed recommendation.
+/// This is separate from the load context: a skill may be selected or receive
+/// feedback in another project after its original suggestion was replaced.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SignalAttribution {
+    pub contributions: HashMap<SignalType, f64>,
+    pub context: SuggestionContext,
+}
+
+impl SignalAttribution {
+    /// Capture positive weighted factors from the scorer used for this skill.
+    #[must_use]
+    pub fn from_relevance(
+        breakdown: &crate::context::scoring::ScoreBreakdown,
+        weights: &crate::context::scoring::ScoringWeights,
+        context: SuggestionContext,
+    ) -> Option<Self> {
+        let contributions: HashMap<_, _> = [
+            (
+                SignalType::ProjectMatch,
+                breakdown.project_type,
+                weights.project_type,
+            ),
+            (
+                SignalType::FileTypeMatch,
+                breakdown.file_patterns,
+                weights.file_patterns,
+            ),
+            (SignalType::CommandPattern, breakdown.tools, weights.tools),
+            (SignalType::Trigger, breakdown.signals, weights.signals),
+            (
+                SignalType::UserHistory,
+                breakdown.historical,
+                weights.historical,
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(signal, score, weight)| {
+            (score.is_finite() && score > 0.0 && weight.is_finite() && weight > 0.0)
+                .then_some((signal, f64::from(score) * f64::from(weight)))
+        })
+        .collect();
+        (!contributions.is_empty()).then_some(Self {
+            contributions,
+            context,
+        })
+    }
+
+    /// Divide one observation among its recorded contributors. Legacy or
+    /// malformed snapshots never imply exposure to an unrecorded signal.
+    pub(crate) fn update_bandit(&self, bandit: &mut SignalBandit, reward: Reward) {
+        let maximum = self
+            .contributions
+            .values()
+            .copied()
+            .filter(|value| value.is_finite() && *value > 0.0)
+            .fold(0.0_f64, f64::max);
+        if maximum == 0.0 {
+            return;
+        }
+        // Scale before summing so even a corrupt but finite, oversized value
+        // cannot overflow the normalization or poison a model's probabilities.
+        let total: f64 = self
+            .contributions
+            .values()
+            .filter(|value| value.is_finite() && **value > 0.0)
+            .map(|value| value / maximum)
+            .sum();
+        for (signal, contribution) in &self.contributions {
+            if contribution.is_finite() && *contribution > 0.0 {
+                bandit.update_weighted(
+                    *signal,
+                    reward,
+                    &self.context,
+                    (contribution / maximum) / total,
+                );
+            }
+        }
+    }
+}
 
 /// Tracks skill loading sessions for implicit feedback.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -43,6 +135,14 @@ pub struct SkillSession {
 
     /// Interactions with this skill during the session.
     pub interactions: Vec<SkillInteraction>,
+
+    /// Missing for loads recorded before context attribution was available.
+    #[serde(default)]
+    pub context: Option<FeedbackContext>,
+
+    /// Inherited when selecting a suggestion or redisclosing that active load.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal_attribution: Option<SignalAttribution>,
 }
 
 /// An interaction with a skill.
@@ -134,7 +234,7 @@ impl SessionTracker {
     }
 
     /// Record that a skill was loaded.
-    pub fn on_skill_load(&mut self, skill_id: &str) {
+    pub fn on_skill_load(&mut self, skill_id: &str, context: Option<FeedbackContext>) {
         let now = Utc::now();
         self.loaded_skills.insert(
             skill_id.to_string(),
@@ -143,6 +243,8 @@ impl SessionTracker {
                 loaded_at: now,
                 unloaded_at: None,
                 interactions: vec![],
+                context,
+                signal_attribution: None,
             },
         );
         self.interactions.push(SessionInteraction {
@@ -156,7 +258,13 @@ impl SessionTracker {
 
     /// Record that a skill was unloaded.
     pub fn on_skill_unload(&mut self, skill_id: &str) -> Option<SkillFeedback> {
+        let session = self.loaded_skills.get_mut(skill_id)?;
+        if session.unloaded_at.is_some() {
+            return None;
+        }
         let now = Utc::now();
+        session.unloaded_at = Some(now);
+        let feedback = Self::compute_implicit_feedback_static(session);
         self.interactions.push(SessionInteraction {
             skill_id: Some(skill_id.to_string()),
             event: SessionEvent::SkillUnloaded {
@@ -165,12 +273,7 @@ impl SessionTracker {
             timestamp: now,
         });
 
-        if let Some(session) = self.loaded_skills.get_mut(skill_id) {
-            session.unloaded_at = Some(now);
-            Some(Self::compute_implicit_feedback_static(session))
-        } else {
-            None
-        }
+        Some(feedback)
     }
 
     /// Record an interaction with a skill.
@@ -212,9 +315,10 @@ impl SessionTracker {
 
         let mut feedbacks = Vec::new();
         for (skill_id, session) in &mut self.loaded_skills {
-            if session.unloaded_at.is_none() {
-                session.unloaded_at = Some(now);
+            if session.unloaded_at.is_some() {
+                continue;
             }
+            session.unloaded_at = Some(now);
             let feedback = Self::compute_implicit_feedback_static(session);
             feedbacks.push((skill_id.clone(), feedback));
         }
@@ -225,14 +329,29 @@ impl SessionTracker {
     fn compute_implicit_feedback_static(session: &SkillSession) -> SkillFeedback {
         let end = session.unloaded_at.unwrap_or_else(Utc::now);
         let duration = end.signed_duration_since(session.loaded_at);
-        let minutes = duration.num_minutes().max(0) as u32;
+        let base_minutes = duration.num_minutes().max(0) as u32;
+        let bonus_minutes: u32 = session
+            .interactions
+            .iter()
+            .map(|i| match &i.interaction_type {
+                InteractionType::RuleFollowed
+                | InteractionType::ExampleUsed
+                | InteractionType::ChecklistProgressed => 2,
+                InteractionType::ContentViewed
+                | InteractionType::Searched
+                | InteractionType::LoadedAtLevel { .. } => 0,
+            })
+            .sum();
+        let minutes = base_minutes.saturating_add(bonus_minutes);
 
-        if minutes < 1 {
+        if minutes < 1 && session.interactions.is_empty() {
             SkillFeedback::UnloadedQuickly
-        } else if session.interactions.is_empty() {
+        } else if bonus_minutes == 0 {
             SkillFeedback::LoadedOnly
         } else {
-            SkillFeedback::UsedDuration { minutes }
+            SkillFeedback::UsedDuration {
+                minutes: minutes.max(1),
+            }
         }
     }
 
@@ -303,6 +422,14 @@ pub struct SuggestionRecord {
 
     /// What happened with this suggestion.
     pub outcome: SuggestionOutcome,
+
+    /// Missing for suggestions recorded before context attribution was available.
+    #[serde(default)]
+    pub context: Option<FeedbackContext>,
+
+    /// Absent for historical suggestions and rankings without signal weighting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal_attribution: Option<SignalAttribution>,
 }
 
 /// Outcome of a suggestion.
@@ -316,6 +443,8 @@ pub enum SuggestionOutcome {
     Ignored,
     /// User explicitly hid this skill.
     Hidden,
+    /// Explicit feedback supersedes implicit selection/ignore signals.
+    FeedbackProvided,
 }
 
 impl SuggestionTracker {
@@ -330,6 +459,23 @@ impl SuggestionTracker {
         &mut self,
         skill_ids: &[String],
         context_fingerprint_hash: Option<u64>,
+        context: Option<FeedbackContext>,
+    ) {
+        self.record_suggestions_with_attributions(
+            skill_ids,
+            context_fingerprint_hash,
+            context,
+            &HashMap::new(),
+        );
+    }
+
+    /// Record each skill's own scoring evidence alongside the shared context.
+    pub fn record_suggestions_with_attributions(
+        &mut self,
+        skill_ids: &[String],
+        context_fingerprint_hash: Option<u64>,
+        context: Option<FeedbackContext>,
+        attributions: &HashMap<String, SignalAttribution>,
     ) {
         let now = Utc::now();
         self.last_suggestion_time = Some(now);
@@ -349,6 +495,8 @@ impl SuggestionTracker {
                         context_fingerprint_hash,
                         position,
                         outcome: SuggestionOutcome::Pending,
+                        context: context.clone(),
+                        signal_attribution: attributions.get(skill_id).cloned(),
                     },
                 );
             }
@@ -367,6 +515,14 @@ impl SuggestionTracker {
         if let Some(record) = self.shown_suggestions.get_mut(skill_id) {
             record.outcome = SuggestionOutcome::Hidden;
         }
+    }
+
+    /// The snapshot associated with the suggestion, independent of later loads.
+    #[must_use]
+    pub fn context_for_skill(&self, skill_id: &str) -> Option<&FeedbackContext> {
+        self.shown_suggestions
+            .get(skill_id)
+            .and_then(|record| record.context.as_ref())
     }
 
     /// End tracking and return feedback for ignored suggestions.
@@ -434,9 +590,67 @@ impl FeedbackCollector {
         }
     }
 
+    /// Default persistence path under `ms_root`.
+    #[must_use]
+    pub fn default_path(ms_root: &std::path::Path) -> std::path::PathBuf {
+        ms_root.join("suggestion_tracking.json")
+    }
+
+    fn default_for_env() -> Self {
+        std::env::var("MS_SESSION_ID")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map_or_else(Self::new, Self::with_session_id)
+    }
+
+    /// Load a `FeedbackCollector` from disk, returning an error if an existing file
+    /// cannot be read or parsed so callers do not silently overwrite corrupt state.
+    pub fn load_checked(path: &std::path::Path) -> crate::error::Result<Self> {
+        if !path.exists() {
+            return Ok(Self::default_for_env());
+        }
+        let raw = std::fs::read_to_string(path)?;
+        serde_json::from_str(&raw).map_err(|err| {
+            crate::error::MsError::Serialization(format!(
+                "suggestion tracking parse ({}): {err}",
+                path.display()
+            ))
+        })
+    }
+
+    /// Load a `FeedbackCollector` from disk, falling back to a new instance.
+    #[must_use]
+    pub fn load(path: &std::path::Path) -> Self {
+        Self::load_checked(path).unwrap_or_else(|_| Self::default_for_env())
+    }
+
+    /// Save the `FeedbackCollector` to disk.
+    pub fn save(&self, path: &std::path::Path) -> crate::error::Result<()> {
+        crate::core::recovery::atomic_write(path, &serde_json::to_vec_pretty(self)?)
+    }
+
     /// Record skill load event.
-    pub fn on_skill_load(&mut self, skill_id: &str) {
-        self.session.on_skill_load(skill_id);
+    pub fn on_skill_load(&mut self, skill_id: &str, context: Option<FeedbackContext>) {
+        let pending = self
+            .suggestions
+            .shown_suggestions
+            .get(skill_id)
+            .filter(|record| record.outcome == SuggestionOutcome::Pending);
+        let attribution = if let Some(record) = pending {
+            record.signal_attribution.clone()
+        } else {
+            // A brief-to-full redisclosure is still the same observed load.
+            // Once it was settled, a fresh manual load has no signal exposure.
+            self.session
+                .loaded_skills
+                .get(skill_id)
+                .filter(|session| session.unloaded_at.is_none())
+                .and_then(|session| session.signal_attribution.clone())
+        };
+        self.session.on_skill_load(skill_id, context);
+        if let Some(session) = self.session.loaded_skills.get_mut(skill_id) {
+            session.signal_attribution = attribution;
+        }
         // If this skill was suggested, mark it as selected
         self.suggestions.on_suggestion_selected(skill_id);
     }
@@ -451,9 +665,73 @@ impl FeedbackCollector {
         &mut self,
         skill_ids: &[String],
         context_fingerprint_hash: Option<u64>,
+        context: Option<FeedbackContext>,
     ) {
         self.suggestions
-            .record_suggestions(skill_ids, context_fingerprint_hash);
+            .record_suggestions(skill_ids, context_fingerprint_hash, context);
+    }
+
+    pub fn on_suggestions_shown_with_attributions(
+        &mut self,
+        skill_ids: &[String],
+        context_fingerprint_hash: Option<u64>,
+        context: Option<FeedbackContext>,
+        attributions: &HashMap<String, SignalAttribution>,
+    ) {
+        self.suggestions.record_suggestions_with_attributions(
+            skill_ids,
+            context_fingerprint_hash,
+            context,
+            attributions,
+        );
+    }
+
+    /// Use the actual load context while a skill is active. A recommendation
+    /// shown after that load ended becomes the next feedback target. Missing
+    /// legacy snapshots stay unattributed rather than using today's directory.
+    #[must_use]
+    pub fn context_for_skill(&self, skill_id: &str) -> Option<&FeedbackContext> {
+        if let Some(session) = self.session.loaded_skills.get(skill_id) {
+            if let Some(suggestion) = self.suggestions.shown_suggestions.get(skill_id) {
+                if session
+                    .unloaded_at
+                    .is_some_and(|ended_at| suggestion.shown_at > ended_at)
+                {
+                    return suggestion.context.as_ref();
+                }
+            }
+            session.context.as_ref()
+        } else {
+            self.suggestions.context_for_skill(skill_id)
+        }
+    }
+
+    /// Match the same feedback target as `context_for_skill`, retaining the
+    /// recommendation's original signal context even if its load moved projects.
+    #[must_use]
+    pub fn signal_attribution_for_skill(&self, skill_id: &str) -> Option<&SignalAttribution> {
+        let suggestion = self.suggestions.shown_suggestions.get(skill_id);
+        if let Some(session) = self.session.loaded_skills.get(skill_id) {
+            if let Some(suggestion) = suggestion
+                && session
+                    .unloaded_at
+                    .is_some_and(|ended_at| suggestion.shown_at > ended_at)
+            {
+                return suggestion.signal_attribution.as_ref();
+            }
+            session.signal_attribution.as_ref()
+        } else {
+            suggestion.and_then(|record| record.signal_attribution.as_ref())
+        }
+    }
+
+    /// Settle only this skill. Explicit feedback is the observation; do not also
+    /// emit unload rewards or mark unrelated recommendations as ignored.
+    pub fn on_explicit_feedback(&mut self, skill_id: &str) {
+        let _ = self.session.on_skill_unload(skill_id);
+        if let Some(record) = self.suggestions.shown_suggestions.get_mut(skill_id) {
+            record.outcome = SuggestionOutcome::FeedbackProvided;
+        }
     }
 
     /// End the session and collect all feedback.
@@ -485,6 +763,9 @@ impl FeedbackCollector {
         feedback: &SkillFeedback,
         features: &ContextFeatures,
     ) {
+        let features = self
+            .context_for_skill(skill_id)
+            .map_or(features, |context| &context.features);
         bandit.update(skill_id, features, feedback);
     }
 
@@ -497,12 +778,19 @@ impl FeedbackCollector {
         bandit: &mut ContextualBandit,
         features: &ContextFeatures,
     ) -> Vec<(String, SkillFeedback)> {
-        let all_feedback = self.end_session();
-
+        let mut all_feedback = self.session.end_session();
         for (skill_id, feedback) in &all_feedback {
+            self.update_bandit_for_skill(bandit, skill_id, feedback, features);
+        }
+        let ignored = self.suggestions.end_tracking();
+        for (skill_id, feedback) in &ignored {
+            let features = self
+                .suggestions
+                .context_for_skill(skill_id)
+                .map_or(features, |context| &context.features);
             bandit.update(skill_id, features, feedback);
         }
-
+        all_feedback.extend(ignored);
         all_feedback
     }
 
@@ -516,7 +804,7 @@ impl FeedbackCollector {
         features: &ContextFeatures,
     ) -> Option<SkillFeedback> {
         if let Some(feedback) = self.on_skill_unload(skill_id) {
-            bandit.update(skill_id, features, &feedback);
+            self.update_bandit_for_skill(bandit, skill_id, &feedback, features);
             Some(feedback)
         } else {
             None
@@ -527,8 +815,6 @@ impl FeedbackCollector {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::thread;
-    use std::time::Duration;
 
     #[test]
     fn test_session_tracker_new() {
@@ -541,7 +827,7 @@ mod tests {
     fn test_skill_load_unload() {
         let mut tracker = SessionTracker::new();
 
-        tracker.on_skill_load("rust-errors");
+        tracker.on_skill_load("rust-errors", None);
         assert!(tracker.is_skill_loaded("rust-errors"));
 
         let feedback = tracker.on_skill_unload("rust-errors");
@@ -554,7 +840,7 @@ mod tests {
     fn test_skill_with_interactions() {
         let mut tracker = SessionTracker::new();
 
-        tracker.on_skill_load("rust-errors");
+        tracker.on_skill_load("rust-errors", None);
         tracker.record_interaction("rust-errors", InteractionType::ContentViewed);
         tracker.record_interaction("rust-errors", InteractionType::RuleFollowed);
 
@@ -571,8 +857,8 @@ mod tests {
     fn test_session_stats() {
         let mut tracker = SessionTracker::new();
 
-        tracker.on_skill_load("skill-a");
-        tracker.on_skill_load("skill-b");
+        tracker.on_skill_load("skill-a", None);
+        tracker.on_skill_load("skill-b", None);
         tracker.record_interaction("skill-a", InteractionType::ExampleUsed);
         let _ = tracker.on_skill_unload("skill-b");
 
@@ -586,7 +872,7 @@ mod tests {
     fn test_suggestion_tracker() {
         let mut tracker = SuggestionTracker::new();
 
-        tracker.record_suggestions(&["skill-a".to_string(), "skill-b".to_string()], None);
+        tracker.record_suggestions(&["skill-a".to_string(), "skill-b".to_string()], None, None);
 
         assert_eq!(tracker.pending_suggestions().len(), 2);
 
@@ -608,6 +894,7 @@ mod tests {
                 "skill-c".to_string(),
             ],
             None,
+            None,
         );
 
         tracker.on_suggestion_selected("skill-a");
@@ -626,10 +913,10 @@ mod tests {
         let mut collector = FeedbackCollector::new();
 
         // Show suggestions
-        collector.on_suggestions_shown(&["skill-a".to_string(), "skill-b".to_string()], None);
+        collector.on_suggestions_shown(&["skill-a".to_string(), "skill-b".to_string()], None, None);
 
         // Load skill-a (marks as selected)
-        collector.on_skill_load("skill-a");
+        collector.on_skill_load("skill-a", None);
 
         // Unload skill-a quickly
         let feedback = collector.on_skill_unload("skill-a");
@@ -638,8 +925,10 @@ mod tests {
         // End session
         let all_feedback = collector.end_session();
 
-        // Should have feedback for skill-a (loaded) and skill-b (ignored)
-        assert!(all_feedback.len() >= 1);
+        // The unloaded skill was already observed; only skill-b is still pending.
+        assert_eq!(all_feedback.len(), 1);
+        assert_eq!(all_feedback[0].0, "skill-b");
+        assert!(collector.end_session().is_empty());
     }
 
     #[test]
@@ -651,11 +940,396 @@ mod tests {
     #[test]
     fn test_loaded_duration_calculation() {
         let mut tracker = SessionTracker::new();
-        tracker.on_skill_load("skill-a");
+        tracker.on_skill_load("skill-a", None);
 
         // Duration should be 0 or close to 0 immediately
         let duration = tracker.skill_load_duration_minutes("skill-a");
         assert!(duration.is_some());
         assert!(duration.unwrap() < 1);
+    }
+
+    #[test]
+    fn test_feedback_collector_persistence_roundtrip() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = FeedbackCollector::default_path(temp.path());
+        let mut collector = FeedbackCollector::new();
+        collector.on_suggestions_shown(&["s1".to_string(), "s2".to_string()], Some(42), None);
+        collector.on_skill_load("s1", None);
+        collector.save(&path).unwrap();
+
+        let mut loaded = FeedbackCollector::load(&path);
+        assert_eq!(loaded.suggestions.pending_suggestions().len(), 1);
+        assert_eq!(loaded.suggestions.pending_suggestions()[0].skill_id, "s2");
+        let ignored = loaded.suggestions.end_tracking();
+        assert_eq!(ignored.len(), 1);
+        assert_eq!(ignored[0].0, "s2");
+    }
+
+    fn project_context(index: usize) -> FeedbackContext {
+        let mut context = FeedbackContext::default();
+        context.features.project_type[index] = 1.0;
+        context.signals.tech_stack = Some(format!("project-{index}"));
+        context
+    }
+
+    fn attribution(signal: SignalType, project: &str) -> SignalAttribution {
+        SignalAttribution {
+            contributions: HashMap::from([(signal, 1.0)]),
+            context: SuggestionContext {
+                tech_stack: Some(project.to_string()),
+                ..Default::default()
+            },
+        }
+    }
+
+    #[test]
+    fn attributed_feedback_learns_distinct_weights_from_actual_scorer_factors() {
+        use crate::context::scoring::{ScoreBreakdown, ScoringWeights};
+
+        let context = project_context(0).signals;
+        let attribution = SignalAttribution::from_relevance(
+            &ScoreBreakdown {
+                project_type: 1.0,
+                file_patterns: 0.5,
+                ..Default::default()
+            },
+            &ScoringWeights::new(0.3, 0.2, 0.2, 0.2, 0.1),
+            context.clone(),
+        )
+        .unwrap();
+        let mut bandit = SignalBandit::new();
+        attribution.update_bandit(&mut bandit, Reward::Success);
+        assert!((bandit.arms[&SignalType::ProjectMatch].successes - 0.75).abs() < 1e-6);
+        assert!((bandit.arms[&SignalType::FileTypeMatch].successes - 0.25).abs() < 1e-6);
+        for signal in [
+            SignalType::Bm25,
+            SignalType::Embedding,
+            SignalType::Freshness,
+            SignalType::CommandPattern,
+            SignalType::Trigger,
+            SignalType::UserHistory,
+        ] {
+            assert_eq!(bandit.arms[&signal].observations(), 0.0);
+        }
+        let weights = bandit.estimated_weights(&context);
+        assert!(weights.get(SignalType::ProjectMatch) > weights.get(SignalType::FileTypeMatch));
+        assert!(weights.get(SignalType::FileTypeMatch) > weights.get(SignalType::Embedding));
+
+        let file_failure = SignalAttribution {
+            contributions: HashMap::from([(SignalType::FileTypeMatch, 1.0)]),
+            context: context.clone(),
+        };
+        for _ in 0..5 {
+            file_failure.update_bandit(&mut bandit, Reward::Failure);
+        }
+        let weights = bandit.estimated_weights(&context);
+        assert!(weights.get(SignalType::ProjectMatch) > weights.get(SignalType::Embedding));
+        assert!(weights.get(SignalType::FileTypeMatch) < weights.get(SignalType::Embedding));
+        assert_eq!(bandit.arms[&SignalType::ProjectMatch].failures, 0.0);
+    }
+
+    #[test]
+    fn attribution_ignores_unmatched_disabled_and_invalid_factors() {
+        use crate::context::scoring::{ScoreBreakdown, ScoringWeights};
+
+        assert!(
+            SignalAttribution::from_relevance(
+                &ScoreBreakdown {
+                    project_type: 1.0,
+                    file_patterns: 0.0,
+                    tools: f32::NAN,
+                    signals: f32::INFINITY,
+                    historical: -1.0,
+                },
+                &ScoringWeights::new(0.0, 1.0, 1.0, 1.0, -1.0),
+                SuggestionContext::default(),
+            )
+            .is_none()
+        );
+
+        let malformed = SignalAttribution {
+            contributions: HashMap::from([
+                (SignalType::ProjectMatch, f64::MAX),
+                (SignalType::FileTypeMatch, f64::MAX),
+                (SignalType::Embedding, f64::NAN),
+                (SignalType::Bm25, f64::INFINITY),
+                (SignalType::Trigger, -1.0),
+                (SignalType::Freshness, 0.0),
+            ]),
+            context: SuggestionContext::default(),
+        };
+        let mut bandit = SignalBandit::new();
+        malformed.update_bandit(&mut bandit, Reward::Success);
+        assert_eq!(bandit.arms[&SignalType::ProjectMatch].successes, 0.5);
+        assert_eq!(bandit.arms[&SignalType::FileTypeMatch].successes, 0.5);
+        assert_eq!(
+            bandit
+                .arms
+                .values()
+                .map(|arm| arm.observations())
+                .sum::<f64>(),
+            1.0
+        );
+        assert!(
+            bandit
+                .arms
+                .values()
+                .all(|arm| arm.estimated_prob.is_finite())
+        );
+    }
+
+    #[test]
+    fn selected_attribution_survives_recommendation_replacement_and_project_change() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = FeedbackCollector::default_path(temp.path());
+        let mut collector = FeedbackCollector::new();
+        collector.on_suggestions_shown_with_attributions(
+            &["skill".to_string(), "other".to_string()],
+            Some(1),
+            Some(project_context(0)),
+            &HashMap::from([
+                (
+                    "skill".to_string(),
+                    attribution(SignalType::ProjectMatch, "rust"),
+                ),
+                ("other".to_string(), attribution(SignalType::Trigger, "go")),
+            ]),
+        );
+        collector.on_skill_load("skill", Some(project_context(2)));
+        collector.on_suggestions_shown_with_attributions(
+            &["skill".to_string()],
+            Some(2),
+            Some(project_context(2)),
+            &HashMap::from([(
+                "skill".to_string(),
+                attribution(SignalType::FileTypeMatch, "python"),
+            )]),
+        );
+        collector.save(&path).unwrap();
+        let mut restored = FeedbackCollector::load_checked(&path).unwrap();
+        let selected = restored.signal_attribution_for_skill("skill").unwrap();
+        assert_eq!(selected.context.tech_stack.as_deref(), Some("rust"));
+        assert_eq!(
+            selected.contributions,
+            HashMap::from([(SignalType::ProjectMatch, 1.0)])
+        );
+        assert_eq!(
+            restored
+                .context_for_skill("skill")
+                .unwrap()
+                .features
+                .project_type[2],
+            1.0
+        );
+        assert_eq!(
+            restored
+                .signal_attribution_for_skill("other")
+                .unwrap()
+                .context
+                .tech_stack
+                .as_deref(),
+            Some("go")
+        );
+
+        restored.on_explicit_feedback("skill");
+        restored.on_suggestions_shown_with_attributions(
+            &["skill".to_string()],
+            Some(3),
+            Some(project_context(2)),
+            &HashMap::from([(
+                "skill".to_string(),
+                attribution(SignalType::FileTypeMatch, "python"),
+            )]),
+        );
+        let ended_at = restored.session.loaded_skills["skill"].unloaded_at.unwrap();
+        restored
+            .suggestions
+            .shown_suggestions
+            .get_mut("skill")
+            .unwrap()
+            .shown_at = ended_at + chrono::Duration::seconds(1);
+        let latest = restored.signal_attribution_for_skill("skill").unwrap();
+        assert_eq!(latest.context.tech_stack.as_deref(), Some("python"));
+        restored.on_skill_load("skill", None);
+        assert_eq!(
+            restored
+                .signal_attribution_for_skill("skill")
+                .unwrap()
+                .contributions,
+            HashMap::from([(SignalType::FileTypeMatch, 1.0)])
+        );
+    }
+
+    #[test]
+    fn direct_or_historical_load_never_borrows_prior_signal_exposure() {
+        let mut collector = FeedbackCollector::new();
+        collector.on_suggestions_shown_with_attributions(
+            &["skill".to_string()],
+            None,
+            Some(project_context(0)),
+            &HashMap::from([(
+                "skill".to_string(),
+                attribution(SignalType::ProjectMatch, "rust"),
+            )]),
+        );
+        collector.on_skill_load("skill", None);
+        assert!(collector.signal_attribution_for_skill("skill").is_some());
+        collector.on_skill_load("another", Some(project_context(0)));
+        assert!(collector.signal_attribution_for_skill("another").is_none());
+
+        let mut historical = serde_json::to_value(&collector).unwrap();
+        historical["session"]["loaded_skills"]["skill"]
+            .as_object_mut()
+            .unwrap()
+            .remove("signal_attribution");
+        let historical: FeedbackCollector = serde_json::from_value(historical).unwrap();
+        assert!(historical.signal_attribution_for_skill("skill").is_none());
+
+        // Redisclosure preserves the active selection's exposure, but never
+        // resurrects it for a new manual load after that observation settled.
+        collector.on_skill_load("skill", Some(project_context(2)));
+        assert!(collector.signal_attribution_for_skill("skill").is_some());
+        collector.on_explicit_feedback("skill");
+        collector.on_skill_load("skill", Some(project_context(2)));
+        assert!(collector.signal_attribution_for_skill("skill").is_none());
+        collector.on_suggestions_shown(&["skill".to_string()], None, Some(project_context(2)));
+        collector.on_skill_load("skill", None);
+        assert!(collector.signal_attribution_for_skill("skill").is_none());
+    }
+
+    #[test]
+    fn test_unload_and_session_end_emit_each_load_once() {
+        let mut tracker = SessionTracker::new();
+        tracker.on_skill_load("first", None);
+        tracker.on_skill_load("second", None);
+        assert!(tracker.on_skill_unload("first").is_some());
+        assert!(tracker.on_skill_unload("first").is_none());
+
+        let remaining = tracker.end_session();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].0, "second");
+        assert!(tracker.end_session().is_empty());
+        assert!(tracker.on_skill_unload("second").is_none());
+
+        tracker.on_skill_load("first", None);
+        assert!(tracker.on_skill_unload("first").is_some());
+    }
+
+    #[test]
+    fn test_displaying_full_content_is_not_evidence_of_use() {
+        let mut tracker = SessionTracker::new();
+        tracker.on_skill_load("displayed", None);
+        tracker.record_interaction(
+            "displayed",
+            InteractionType::LoadedAtLevel {
+                level: "full".to_string(),
+            },
+        );
+        tracker.record_interaction("displayed", InteractionType::ContentViewed);
+        tracker.record_interaction("displayed", InteractionType::Searched);
+        assert!(matches!(
+            tracker.on_skill_unload("displayed"),
+            Some(SkillFeedback::LoadedOnly)
+        ));
+
+        tracker.on_skill_load("used", None);
+        tracker.record_interaction("used", InteractionType::RuleFollowed);
+        assert!(matches!(
+            tracker.on_skill_unload("used"),
+            Some(SkillFeedback::UsedDuration { .. })
+        ));
+    }
+
+    #[test]
+    fn test_explicit_feedback_leaves_other_loads_and_suggestions_active() {
+        let mut collector = FeedbackCollector::new();
+        collector.on_suggestions_shown(
+            &["first".to_string(), "pending".to_string()],
+            None,
+            Some(project_context(0)),
+        );
+        collector.on_skill_load("first", Some(project_context(0)));
+        collector.on_skill_load("second", Some(project_context(2)));
+        collector.on_explicit_feedback("first");
+
+        assert!(!collector.session.is_skill_loaded("first"));
+        assert!(collector.session.is_skill_loaded("second"));
+        assert_eq!(collector.suggestions.pending_suggestions().len(), 1);
+        assert_eq!(
+            collector.suggestions.pending_suggestions()[0].skill_id,
+            "pending"
+        );
+        let remaining = collector.end_session();
+        assert_eq!(remaining.len(), 2);
+        assert!(remaining.iter().all(|(id, _)| id != "first"));
+    }
+
+    #[test]
+    fn test_feedback_context_survives_persistence_and_new_recommendations() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = FeedbackCollector::default_path(temp.path());
+        let mut collector = FeedbackCollector::new();
+        collector.on_suggestions_shown(&["skill".to_string()], Some(1), Some(project_context(2)));
+        collector.on_skill_load("skill", Some(project_context(0)));
+        collector.save(&path).unwrap();
+
+        let mut loaded = FeedbackCollector::load_checked(&path).unwrap();
+        assert_eq!(
+            loaded
+                .context_for_skill("skill")
+                .unwrap()
+                .features
+                .project_type[0],
+            1.0
+        );
+        loaded.on_explicit_feedback("skill");
+        loaded.on_suggestions_shown(&["skill".to_string()], Some(2), Some(project_context(2)));
+        // Give the newly shown recommendation a strictly later timestamp
+        // without depending on wall-clock precision or sleeping.
+        let ended_at = loaded.session.loaded_skills["skill"].unloaded_at.unwrap();
+        loaded
+            .suggestions
+            .shown_suggestions
+            .get_mut("skill")
+            .unwrap()
+            .shown_at = ended_at + chrono::Duration::seconds(1);
+        let context = loaded.context_for_skill("skill").unwrap();
+        assert_eq!(context.features.project_type[0], 0.0);
+        assert_eq!(context.features.project_type[2], 1.0);
+    }
+
+    #[test]
+    fn test_legacy_load_without_context_does_not_borrow_a_prior_suggestion() {
+        let mut collector = FeedbackCollector::new();
+        collector.on_suggestions_shown(&["skill".to_string()], None, Some(project_context(0)));
+        collector.on_skill_load("skill", None);
+        let mut json = serde_json::to_value(&collector).unwrap();
+        json["session"]["loaded_skills"]["skill"]
+            .as_object_mut()
+            .unwrap()
+            .remove("context");
+        let loaded: FeedbackCollector = serde_json::from_value(json).unwrap();
+        assert!(loaded.context_for_skill("skill").is_none());
+    }
+
+    #[test]
+    fn test_feedback_collector_load_checked_rejects_corrupt_json() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = FeedbackCollector::default_path(temp.path());
+
+        // Missing file succeeds with a fresh collector.
+        let missing = FeedbackCollector::load_checked(&path).unwrap();
+        assert!(missing.suggestions.all_suggestions().is_empty());
+
+        // Corrupt existing file must error instead of silently returning default.
+        let corrupt = b"{\"session\": broken_json";
+        std::fs::write(&path, corrupt).unwrap();
+        let err = FeedbackCollector::load_checked(&path)
+            .expect_err("corrupt suggestion_tracking.json must error");
+        assert!(
+            err.to_string().contains("suggestion tracking parse"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), corrupt);
     }
 }

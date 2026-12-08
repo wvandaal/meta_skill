@@ -188,23 +188,34 @@ impl TestFixture {
         fixture
     }
 
-    /// Create fixture with mock CASS integration
+    /// Create fixture with CASS session and extraction fixtures from `tests/fixtures/cass/`
     pub fn with_mock_cass(test_name: &str) -> Self {
         let fixture = Self::new(test_name);
 
         let cass_dir = fixture.root.join("mock_cass");
-        std::fs::create_dir_all(&cass_dir).expect("Failed to create mock CASS dir");
+        std::fs::create_dir_all(&cass_dir).expect("Failed to create CASS fixture dir");
 
-        let extraction = r#"{
+        let repo_cass_fixtures =
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/cass");
+        let extraction_fixture = repo_cass_fixtures.join("debugging-skill.json");
+        let extraction = std::fs::read_to_string(&extraction_fixture).unwrap_or_else(|_| {
+            r#"{
   "skill_name": "test-skill",
   "description": "A test skill for integration testing",
   "patterns": ["pattern1", "pattern2"],
   "confidence": 0.85
-}"#;
+}"#
+            .to_string()
+        });
         std::fs::write(cass_dir.join("extraction.json"), extraction)
-            .expect("Failed to write mock extraction");
+            .expect("Failed to write CASS extraction fixture");
 
-        println!("[FIXTURE] Mock CASS configured at: {cass_dir:?}");
+        let session_fixture = repo_cass_fixtures.join("session-001.jsonl");
+        if let Ok(session_data) = std::fs::read_to_string(&session_fixture) {
+            let _ = std::fs::write(cass_dir.join("session-001.jsonl"), session_data);
+        }
+
+        println!("[FIXTURE] CASS fixtures configured at: {cass_dir:?}");
 
         fixture
     }
@@ -309,6 +320,27 @@ impl TestFixture {
             .spawn()
             .expect("Failed to spawn ms command");
 
+        // Drain stdout/stderr CONCURRENTLY with the wait loop. Reading only
+        // after exit deadlocks: once the child fills the ~64KB pipe buffer
+        // (e.g. the e2e workflow exports RUST_LOG=debug, so every `ms`
+        // invocation logs megabytes to stderr) it blocks on write while we
+        // block waiting for it to exit — every fixture-driven test then dies
+        // as a 30s "Command timed out" (#150's 76 CI-only e2e failures).
+        let stdout_reader = child.stdout.take().map(|mut out| {
+            std::thread::spawn(move || {
+                let mut buf = String::new();
+                let _ = out.read_to_string(&mut buf);
+                buf
+            })
+        });
+        let stderr_reader = child.stderr.take().map(|mut err| {
+            std::thread::spawn(move || {
+                let mut buf = String::new();
+                let _ = err.read_to_string(&mut buf);
+                buf
+            })
+        });
+
         // Wait with timeout
         let result: Result<std::process::ExitStatus, String> = loop {
             match child.try_wait() {
@@ -316,6 +348,8 @@ impl TestFixture {
                 Ok(None) => {
                     if start.elapsed() > timeout {
                         let _ = child.kill();
+                        // Reap the killed child so the reader threads see EOF.
+                        let _ = child.wait();
                         break Err("Command timed out".to_string());
                     }
                     std::thread::sleep(Duration::from_millis(50));
@@ -326,24 +360,30 @@ impl TestFixture {
 
         let elapsed = start.elapsed();
 
+        // Join the reader threads regardless of outcome so a timed-out
+        // command still reports whatever it managed to print.
+        let stdout_str = stdout_reader
+            .and_then(|handle| handle.join().ok())
+            .unwrap_or_default();
+        let stderr_str = stderr_reader
+            .and_then(|handle| handle.join().ok())
+            .unwrap_or_default();
+
         let (success, exit_code, stdout, stderr) = match result {
-            Ok(status) => {
-                let mut stdout_str = String::new();
-                let mut stderr_str = String::new();
-                if let Some(mut out) = child.stdout.take() {
-                    let _ = out.read_to_string(&mut stdout_str);
-                }
-                if let Some(mut err) = child.stderr.take() {
-                    let _ = err.read_to_string(&mut stderr_str);
-                }
-                (
-                    status.success(),
-                    status.code().unwrap_or(-1),
-                    stdout_str,
-                    stderr_str,
-                )
+            Ok(status) => (
+                status.success(),
+                status.code().unwrap_or(-1),
+                stdout_str,
+                stderr_str,
+            ),
+            Err(msg) => {
+                let stderr = if stderr_str.is_empty() {
+                    msg
+                } else {
+                    format!("{msg}\n{stderr_str}")
+                };
+                (false, -1, stdout_str, stderr)
             }
-            Err(msg) => (false, -1, String::new(), msg),
         };
 
         println!("[CMD] Exit code: {exit_code}");
@@ -636,11 +676,13 @@ impl TestSkill {
         }
     }
 
+    #[allow(dead_code)]
     pub fn with_tags(mut self, tags: Vec<&str>) -> Self {
         self.tags = tags.into_iter().map(String::from).collect();
         self
     }
 
+    #[allow(dead_code)]
     pub fn with_layer(mut self, layer: &str) -> Self {
         self.layer = Some(layer.to_string());
         self

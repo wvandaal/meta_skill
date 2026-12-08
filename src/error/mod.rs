@@ -22,7 +22,7 @@ pub use suggestions::{suggest_for_error, suggest_similar_skills};
 #[derive(Error, Debug)]
 pub enum MsError {
     #[error("Database error: {0}")]
-    Database(#[from] rusqlite::Error),
+    Database(#[from] fsqlite_error::FrankenError),
 
     #[error("Git error: {0}")]
     Git(#[from] git2::Error),
@@ -42,6 +42,13 @@ pub enum MsError {
     #[error("Search index error: {0}")]
     SearchIndex(#[from] tantivy::TantivyError),
 
+    /// A write operation was requested but the search index could only be
+    /// opened read-only — the Tantivy writer lock is held by another process
+    /// (e.g. a live `ms mcp serve`) or the index lives on a read-only
+    /// filesystem. Carries a fully formatted, actionable message. See #133.
+    #[error("{0}")]
+    SearchIndexReadOnly(String),
+
     #[error("JSON serialization error: {0}")]
     Json(#[from] serde_json::Error),
 
@@ -50,6 +57,9 @@ pub enum MsError {
 
     #[error("Query parse error: {0}")]
     QueryParse(String),
+
+    #[error("Embedding failed: {0}")]
+    EmbeddingFailed(String),
 
     #[error("CASS not available: {0}")]
     CassUnavailable(String),
@@ -105,6 +115,16 @@ pub enum MsError {
     #[error("Assertion failed: {0}")]
     AssertionFailed(String),
 
+    /// The report is already printed, so `main` only has to set the exit code.
+    #[error("{0}")]
+    TestsFailed(String),
+
+    /// A validation/diagnostic report was already printed (via global output format
+    /// or command-local `--json`/`--format json`); `main` only has to set the non-zero
+    /// exit code without emitting a duplicate JSON document or stderr `Error:` line.
+    #[error("{0}")]
+    ReportedValidationFailed(String),
+
     #[error("Cyclic inheritance detected for skill '{skill_id}': {}", .cycle.join(" -> "))]
     CyclicInheritance {
         skill_id: String,
@@ -131,10 +151,14 @@ impl MsError {
             Self::Io(_) => ErrorCode::IoError,
             Self::SkillNotFound(_) => ErrorCode::SkillNotFound,
             Self::InvalidSkill(_) => ErrorCode::SkillInvalid,
-            Self::ValidationFailed(_) => ErrorCode::ValidationFailed,
+            Self::ValidationFailed(_) | Self::ReportedValidationFailed(_) => {
+                ErrorCode::ValidationFailed
+            }
             Self::SearchIndex(_) => ErrorCode::IndexCorrupted,
+            Self::SearchIndexReadOnly(_) => ErrorCode::IndexBusy,
             Self::Json(_) | Self::Yaml(_) | Self::Serialization(_) => ErrorCode::SerializationError,
             Self::QueryParse(_) => ErrorCode::SearchQueryInvalid,
+            Self::EmbeddingFailed(_) => ErrorCode::EmbeddingFailed,
             Self::CassUnavailable(_) => ErrorCode::CassUnavailable,
             Self::CmUnavailable(_) => ErrorCode::CmUnavailable,
             Self::BeadsUnavailable(_) => ErrorCode::BeadsUnavailable,
@@ -151,7 +175,7 @@ impl MsError {
             Self::NotImplemented(_) => ErrorCode::NotImplemented,
             Self::NotFound(_) => ErrorCode::NotFound,
             Self::Timeout(_) => ErrorCode::Timeout,
-            Self::AssertionFailed(_) => ErrorCode::AssertionFailed,
+            Self::AssertionFailed(_) | Self::TestsFailed(_) => ErrorCode::AssertionFailed,
             Self::CyclicInheritance { .. } => ErrorCode::SkillCyclicDependency,
             Self::ParentSkillNotFound { .. } => ErrorCode::SkillParentNotFound,
             Self::Import(_) => ErrorCode::ImportFailed,
@@ -247,16 +271,20 @@ impl StructuredError {
         // Get context-aware suggestion
         let suggestion = suggest_for_error(code, context.as_ref());
 
-        Self {
+        let mut structured = Self {
             code,
             numeric_code: code.numeric(),
             message,
             suggestion,
             context,
             recoverable: code.is_recoverable(),
-            help_url: code.help_url(),
+            help_url: None,
             category: code.category().to_string(),
+        };
+        if let Some(url) = code.help_url() {
+            structured = structured.with_help_url(url);
         }
+        structured
     }
 
     /// Add context to this error.

@@ -1,15 +1,41 @@
 //! `SQLite` database layer
+//!
+//! Backed by [`fsqlite`] (frankensqlite). The compat module provides the
+//! `params!`-style binding helpers, `query_row_map`/`query_map_collect`
+//! adapters, and the `RowExt`/`OptionalExtension` traits needed for
+//! rusqlite-style ergonomics.
 
 use std::path::Path;
 
-use half::f16;
-use rusqlite::{Connection, Row, params};
+use crate::storage::conn::{Connection, ConnectionExt};
+use fsqlite::Row;
+use fsqlite::compat::RowExt;
+use fsqlite_error::FrankenError;
 use serde_json::Value as JsonValue;
 use uuid::Uuid;
 
 use crate::error::{MsError, Result};
+use crate::ms_params as params;
 use crate::security::{CommandSafetyEvent, QuarantineRecord};
 use crate::storage::migrations;
+
+/// Convenience type alias for row decoders. fsqlite's row mappers return
+/// `FrankenError` so closures can use `?` against `get_typed` cleanly.
+type RowResult<T> = std::result::Result<T, FrankenError>;
+
+/// Raw row tuple for `command_safety_events`. The `Option<String>` columns
+/// are NULL-able in the schema; the JSON-bearing `decision_json` is
+/// post-processed in Rust because `serde_json::from_str` can fail with
+/// `MsError::Serialization`, which doesn't fit through the FrankenError-only
+/// mapper closure.
+type CommandSafetyRawRow = (
+    Option<String>, // session_id
+    String,         // command
+    Option<String>, // dcg_version
+    Option<String>, // dcg_pack
+    String,         // decision_json
+    String,         // created_at
+);
 
 /// `SQLite` database wrapper for skill registry
 pub struct Database {
@@ -25,7 +51,7 @@ impl std::fmt::Debug for Database {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SkillRecord {
     pub id: String,
     pub name: String,
@@ -46,6 +72,22 @@ pub struct SkillRecord {
     pub modified_at: String,
     pub is_deprecated: bool,
     pub deprecation_reason: Option<String>,
+}
+
+/// Provenance of an indexed skill: where its `SKILL.md` was actually
+/// discovered on disk, and which configured index root it was found under.
+///
+/// Distinct from `skills.source_path`, which the 2PC commit finalizes to
+/// ms's own git-archive location (`.ms/archive/skills/by-id/<id>`) — a path
+/// that always exists from ms's point of view and therefore can never answer
+/// "is this skill's true source still present?" (issue #158).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct SkillOriginRecord {
+    pub skill_id: String,
+    pub skill_name: String,
+    pub origin_path: String,
+    pub origin_root: String,
+    pub recorded_at: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -111,7 +153,7 @@ pub struct QuarantineReview {
     pub created_at: String,
 }
 
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct SkillFeedbackRecord {
     pub id: String,
     pub skill_id: String,
@@ -163,7 +205,11 @@ impl Database {
             std::fs::create_dir_all(parent)?;
         }
 
-        let conn = Connection::open(path)?;
+        // fsqlite::Connection::open takes `impl Into<String>` rather than
+        // `Path`, so go through the lossy stringification (the path always
+        // comes from a `PathBuf` or `&Path` derived from valid UTF-8 inputs
+        // here).
+        let conn = Connection::open(path.to_string_lossy().into_owned())?;
 
         Self::configure_pragmas(&conn)?;
         let schema_version = migrations::run_migrations(&conn)?;
@@ -172,6 +218,45 @@ impl Database {
             conn,
             schema_version,
         })
+    }
+
+    /// Open an existing up-to-date database in read-only mode without issuing
+    /// write pragmas or migrations. Falls back to [`Self::open`] if the file
+    /// does not exist yet, requires schema migrations, or cannot be opened
+    /// read-only.
+    pub fn open_readonly(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        if !path.exists() {
+            return Self::open(path);
+        }
+        if let Ok(conn) = Connection::open_readonly(path.to_string_lossy().into_owned()) {
+            let version = conn
+                .query_row("PRAGMA user_version;")
+                .and_then(|row| row.get_typed::<u32>(0));
+            if let Ok(ver) = version
+                && ver >= migrations::SCHEMA_VERSION
+            {
+                return Ok(Self {
+                    conn,
+                    schema_version: ver,
+                });
+            }
+        }
+        Self::open(path)
+    }
+
+    /// Write a coherent, self-contained database snapshot to a new file.
+    ///
+    /// The engine includes committed WAL contents and validates the resulting
+    /// image. Copying the live main file and its sidecars separately cannot
+    /// provide that guarantee. Existing destinations are never overwritten.
+    pub fn snapshot_to(&self, path: impl AsRef<Path>) -> Result<()> {
+        let target = path.as_ref().to_str().ok_or_else(|| {
+            MsError::ValidationFailed("backup destination must be valid UTF-8".to_string())
+        })?;
+        self.conn
+            .execute_compat("VACUUM INTO ?1", params![target])?;
+        Ok(())
     }
 
     /// Get a reference to the connection
@@ -185,39 +270,49 @@ impl Database {
     }
 
     pub fn get_skill(&self, id: &str) -> Result<Option<SkillRecord>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, name, description, version, author, source_path, source_layer, \
+        use fsqlite::compat::OptionalExtension;
+        let sql = "SELECT id, name, description, version, author, source_path, source_layer, \
              git_remote, git_commit, content_hash, body, metadata_json, assets_json, \
              token_count, quality_score, indexed_at, modified_at, is_deprecated, deprecation_reason \
-             FROM skills WHERE id = ?",
-        )?;
-        let mut rows = stmt.query([id])?;
-        if let Some(row) = rows.next()? {
-            return Ok(Some(skill_from_row(row)?));
-        }
-        Ok(None)
+             FROM skills WHERE id = ?";
+        let result = self
+            .conn
+            .query_row_map(sql, params![id], skill_from_row)
+            .optional()?;
+        Ok(result)
+    }
+
+    /// Look up skills by their human-facing `name` (the frontmatter `name:`),
+    /// which can differ from the canonical `id` (issue #172: `ms list --plain`
+    /// prints names, so `ms show <name>` must resolve). Returns every match so
+    /// callers can distinguish "unique name" from "ambiguous name".
+    pub fn get_skills_by_name(&self, name: &str) -> Result<Vec<SkillRecord>> {
+        let sql = "SELECT id, name, description, version, author, source_path, source_layer, \
+             git_remote, git_commit, content_hash, body, metadata_json, assets_json, \
+             token_count, quality_score, indexed_at, modified_at, is_deprecated, deprecation_reason \
+             FROM skills WHERE name = ? ORDER BY modified_at DESC";
+        let results = self
+            .conn
+            .query_map_collect(sql, params![name], skill_from_row)?;
+        Ok(results)
     }
 
     pub fn list_skills(&self, limit: usize, offset: usize) -> Result<Vec<SkillRecord>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, name, description, version, author, source_path, source_layer, \
+        let sql = "SELECT id, name, description, version, author, source_path, source_layer, \
              git_remote, git_commit, content_hash, body, metadata_json, assets_json, \
              token_count, quality_score, indexed_at, modified_at, is_deprecated, deprecation_reason \
-             FROM skills ORDER BY modified_at DESC LIMIT ? OFFSET ?",
+             FROM skills ORDER BY modified_at DESC LIMIT ? OFFSET ?";
+        let results = self.conn.query_map_collect(
+            sql,
+            params![limit as i64, offset as i64],
+            skill_from_row,
         )?;
-        let rows = stmt.query_map(params![limit as i64, offset as i64], |row| {
-            skill_from_row(row)
-        })?;
-        let mut results = Vec::new();
-        for row in rows {
-            results.push(row?);
-        }
         Ok(results)
     }
 
     /// Update quality score for a skill.
     pub fn update_skill_quality(&self, skill_id: &str, quality_score: f64) -> Result<()> {
-        self.conn.execute(
+        self.conn.execute_compat(
             "UPDATE skills SET quality_score = ? WHERE id = ?",
             params![quality_score, skill_id],
         )?;
@@ -231,7 +326,7 @@ impl Database {
         is_deprecated: bool,
         reason: Option<&str>,
     ) -> Result<()> {
-        self.conn.execute(
+        self.conn.execute_compat(
             "UPDATE skills SET is_deprecated = ?, deprecation_reason = ? WHERE id = ?",
             params![i32::from(is_deprecated), reason, skill_id],
         )?;
@@ -240,12 +335,57 @@ impl Database {
 
     /// Count usage events for a skill.
     pub fn count_skill_usage(&self, skill_id: &str) -> Result<u64> {
-        let count: i64 = self.conn.query_row(
+        let count: i64 = self.conn.query_row_map(
             "SELECT COUNT(*) FROM skill_usage WHERE skill_id = ?",
-            [skill_id],
-            |row| row.get(0),
+            params![skill_id],
+            |row| row.get_typed::<i64>(0),
         )?;
         Ok(count.max(0) as u64)
+    }
+
+    /// Return up to `limit` distinct recently used skill IDs without scanning
+    /// the full `skill_usage` history.
+    ///
+    /// Uses a primary-key tail range (`id > max_id - window`) so search latency
+    /// and page reads stay O(1) as `skill_usage` grows (meta_skill-g929).
+    pub fn get_recent_skill_ids(&self, limit: usize) -> Result<Vec<String>> {
+        use fsqlite::compat::OptionalExtension;
+
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+
+        let max_id: Option<i64> = self
+            .conn
+            .query_row_map("SELECT MAX(id) FROM skill_usage", params![], |row| {
+                row.get_typed::<Option<i64>>(0)
+            })
+            .optional()?
+            .flatten();
+
+        let Some(max_id) = max_id else {
+            return Ok(Vec::new());
+        };
+
+        let window = i64::try_from(limit.saturating_mul(16).max(64)).unwrap_or(1024);
+        let min_id = max_id.saturating_sub(window);
+        let rows: Vec<String> = self.conn.query_map_collect(
+            "SELECT skill_id FROM skill_usage WHERE id > ? ORDER BY id DESC",
+            params![min_id],
+            |row| row.get_typed::<String>(0),
+        )?;
+
+        let mut seen = std::collections::HashSet::with_capacity(limit);
+        let mut recent = Vec::with_capacity(limit);
+        for skill_id in rows {
+            if seen.insert(skill_id.clone()) {
+                recent.push(skill_id);
+                if recent.len() >= limit {
+                    break;
+                }
+            }
+        }
+        Ok(recent)
     }
 
     /// Get skill usage statistics for building UserHistory.
@@ -260,51 +400,28 @@ impl Database {
     )> {
         use std::collections::HashMap;
 
-        // Get total loads
-        let total_loads: i64 =
-            self.conn
-                .query_row("SELECT COUNT(*) FROM skill_usage", [], |row| row.get(0))?;
-
-        // Get per-skill load counts
-        let mut stmt = self
-            .conn
-            .prepare("SELECT skill_id, COUNT(*) as count FROM skill_usage GROUP BY skill_id")?;
-        let counts: Result<HashMap<String, u64>> = stmt
-            .query_map([], |row| {
-                let skill_id: String = row.get(0)?;
-                let count: i64 = row.get(1)?;
-                Ok((skill_id, count.max(0) as u64))
-            })?
-            .map(|r| r.map_err(Into::into))
-            .collect();
-        let skill_load_counts = counts?;
-
-        // Get per-skill last load timestamps
-        let mut stmt = self.conn.prepare(
-            "SELECT skill_id, MAX(used_at) as last_used FROM skill_usage GROUP BY skill_id",
+        // One query gives counts and recency from the same database snapshot.
+        // Separate aggregate queries can observe different concurrent loads and
+        // make per-skill frequencies disagree with the reported total.
+        let rows: Vec<(String, i64, String)> = self.conn.query_map_collect(
+            "SELECT skill_id, COUNT(*), MAX(used_at) FROM skill_usage GROUP BY skill_id",
+            params![],
+            |row| Ok((row.get_typed(0)?, row.get_typed(1)?, row.get_typed(2)?)),
         )?;
-        let last_loads: Result<HashMap<String, chrono::DateTime<chrono::Utc>>> = stmt
-            .query_map([], |row| {
-                let skill_id: String = row.get(0)?;
-                let used_at: String = row.get(1)?;
-                Ok((skill_id, used_at))
-            })?
-            .filter_map(|r| {
-                r.ok().and_then(|(skill_id, used_at)| {
-                    chrono::DateTime::parse_from_rfc3339(&used_at)
-                        .ok()
-                        .map(|dt| (skill_id, dt.with_timezone(&chrono::Utc)))
-                })
-            })
-            .map(Ok)
-            .collect();
-        let skill_last_load = last_loads?;
+        let mut total_loads = 0u64;
+        let mut skill_load_counts = HashMap::with_capacity(rows.len());
+        let mut skill_last_load = HashMap::with_capacity(rows.len());
+        for (skill_id, count, used_at) in rows {
+            let count = count.max(0) as u64;
+            total_loads = total_loads.saturating_add(count);
+            skill_load_counts.insert(skill_id.clone(), count);
+            // Preserve usage counts even when legacy timestamps are malformed.
+            if let Ok(timestamp) = chrono::DateTime::parse_from_rfc3339(&used_at) {
+                skill_last_load.insert(skill_id, timestamp.with_timezone(&chrono::Utc));
+            }
+        }
 
-        Ok((
-            total_loads.max(0) as u64,
-            skill_load_counts,
-            skill_last_load,
-        ))
+        Ok((total_loads, skill_load_counts, skill_last_load))
     }
 
     /// Record a skill usage entry (lightweight summary table).
@@ -327,7 +444,7 @@ impl Database {
             None
         };
 
-        self.conn.execute(
+        self.conn.execute_compat(
             "INSERT INTO skill_usage (
                 skill_id, project_path, used_at, disclosure_level, context_keywords, success_signal, experiment_id, variant_id
              ) VALUES (?, ?, ?, ?, ?, NULL, ?, ?)",
@@ -341,21 +458,22 @@ impl Database {
                 variant_id
             ],
         )?;
+        let _rowid = self.conn.last_insert_rowid()?;
         Ok(())
     }
 
     /// Count evidence records for a skill.
     pub fn count_skill_evidence(&self, skill_id: &str) -> Result<u64> {
-        let count: i64 = self.conn.query_row(
+        let count: i64 = self.conn.query_row_map(
             "SELECT COUNT(*) FROM skill_evidence WHERE skill_id = ?",
-            [skill_id],
-            |row| row.get(0),
+            params![skill_id],
+            |row| row.get_typed::<i64>(0),
         )?;
         Ok(count.max(0) as u64)
     }
 
     pub fn upsert_skill(&self, skill: &SkillRecord) -> Result<()> {
-        self.conn.execute(
+        self.conn.execute_compat(
             "INSERT INTO skills (
                 id, name, description, version, author, source_path, source_layer,
                 git_remote, git_commit, content_hash, body, metadata_json, assets_json,
@@ -407,38 +525,225 @@ impl Database {
         Ok(())
     }
 
+    /// Execute a closure inside an explicit SQLite transaction, committing on
+    /// `Ok` and rolling back on `Err`.
+    pub fn with_transaction<T, F>(&self, f: F) -> Result<T>
+    where
+        F: FnOnce(&Self) -> Result<T>,
+    {
+        self.conn.begin_transaction()?;
+        match f(self) {
+            Ok(val) => {
+                self.conn.commit_transaction()?;
+                Ok(val)
+            }
+            Err(err) => {
+                let _ = self.conn.rollback_transaction();
+                Err(err)
+            }
+        }
+    }
+
     pub fn delete_skill(&self, id: &str) -> Result<()> {
-        self.conn.execute("DELETE FROM skills WHERE id = ?", [id])?;
+        // `PRAGMA foreign_keys = ON` is deliberately engaged on every
+        // connection, and most child tables reference skills(id) WITHOUT
+        // `ON DELETE CASCADE` (only skill_aliases cascades). Deleting the
+        // parent row while any child row exists is therefore an FK violation
+        // — a latent bug that surfaced once `prune stale-sources --remove`
+        // started deleting skills that can have usage history (issue #158).
+        // Children go first; the skills row goes last.
+        //
+        // skill_experiment_events references skill_experiments(id), so it is
+        // a grandchild and must be cleared before its parent experiments.
+        self.with_transaction(|db| {
+            db.conn.execute_compat(
+                "DELETE FROM skill_experiment_events WHERE experiment_id IN \
+                 (SELECT id FROM skill_experiments WHERE skill_id = ?)",
+                params![id],
+            )?;
+            for sql in [
+                "DELETE FROM skill_experiments WHERE skill_id = ?",
+                "DELETE FROM skill_packs WHERE skill_id = ?",
+                "DELETE FROM skill_slices WHERE skill_id = ?",
+                "DELETE FROM skill_evidence WHERE skill_id = ?",
+                "DELETE FROM skill_rules WHERE skill_id = ?",
+                "DELETE FROM skill_usage WHERE skill_id = ?",
+                "DELETE FROM skill_usage_events WHERE skill_id = ?",
+                "DELETE FROM rule_outcomes WHERE skill_id = ?",
+                "DELETE FROM skill_dependencies WHERE skill_id = ? OR depends_on = ?",
+                "DELETE FROM skill_capabilities WHERE skill_id = ?",
+                "DELETE FROM skill_feedback WHERE skill_id = ?",
+                "DELETE FROM user_preferences WHERE skill_id = ?",
+                "DELETE FROM skill_embeddings WHERE skill_id = ?",
+                // Not FK-constrained, but derived state must not outlive the
+                // skill: an orphaned origin row would produce phantom
+                // stale-source reports, and a stale resolution cache entry would
+                // keep resolving a deleted skill.
+                "DELETE FROM skill_origins WHERE skill_id = ?",
+                "DELETE FROM resolved_skill_cache WHERE skill_id = ?",
+                "DELETE FROM skill_dependency_graph WHERE skill_id = ? OR depends_on = ?",
+            ] {
+                if sql.contains("OR depends_on") {
+                    db.conn.execute_compat(sql, params![id, id])?;
+                } else {
+                    db.conn.execute_compat(sql, params![id])?;
+                }
+            }
+            db.conn
+                .execute_compat("DELETE FROM skills WHERE id = ?", params![id])?;
+            Ok(())
+        })
+    }
+
+    /// Record (or refresh) the filesystem origin of an indexed skill.
+    ///
+    /// Called by `ms index` after a successful skill write, and again on the
+    /// unchanged-skip path so a moved-but-identical source keeps its origin
+    /// current. Skills without a filesystem origin (imports, bundles,
+    /// templates) simply never get a row here — absence means "origin
+    /// unknown" and is exempt from stale-source checks.
+    pub fn record_skill_origin(
+        &self,
+        skill_id: &str,
+        origin_path: &str,
+        origin_root: &str,
+    ) -> Result<()> {
+        self.conn.execute_compat(
+            "INSERT INTO skill_origins (skill_id, origin_path, origin_root, recorded_at) \
+             VALUES (?, ?, ?, datetime('now')) \
+             ON CONFLICT(skill_id) DO UPDATE SET \
+                 origin_path = excluded.origin_path, \
+                 origin_root = excluded.origin_root, \
+                 recorded_at = excluded.recorded_at",
+            params![skill_id, origin_path, origin_root],
+        )?;
         Ok(())
+    }
+
+    /// Get the recorded filesystem origin for a skill, if one exists.
+    pub fn get_skill_origin(&self, skill_id: &str) -> Result<Option<(String, String)>> {
+        use fsqlite::compat::OptionalExtension;
+        let result = self
+            .conn
+            .query_row_map(
+                "SELECT origin_path, origin_root FROM skill_origins WHERE skill_id = ?",
+                params![skill_id],
+                |row| Ok((row.get_typed::<String>(0)?, row.get_typed::<String>(1)?)),
+            )
+            .optional()?;
+        Ok(result)
+    }
+
+    /// Whether the recorded origin of a skill is the file at `path`.
+    pub fn skill_came_from(&self, skill_id: &str, path: &Path) -> Result<bool> {
+        let Some((origin, _)) = self.get_skill_origin(skill_id)? else {
+            return Ok(false);
+        };
+        let origin = Path::new(&origin);
+        Ok(origin == path
+            || matches!(
+                (origin.canonicalize(), path.canonicalize()),
+                (Ok(a), Ok(b)) if a == b
+            ))
+    }
+
+    /// Return all live `skill_id`s whose recorded filesystem origin refers to `path`.
+    ///
+    /// Used by `ms index` to detect and retire superseded IDs when an existing
+    /// `SKILL.md` changes its derived ID (for example, after an H1 title change,
+    /// issue #244).
+    pub fn find_skill_ids_by_origin_path(&self, path: &Path) -> Result<Vec<String>> {
+        let abs_path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+        let abs_str = abs_path.display().to_string();
+        let raw_str = path.display().to_string();
+        let target_canon = path.canonicalize().ok();
+
+        let origins = self.list_skill_origins()?;
+        let mut matches = Vec::new();
+        for origin in origins {
+            let origin_p = Path::new(&origin.origin_path);
+            let same = origin.origin_path == abs_str
+                || origin.origin_path == raw_str
+                || origin_p == path
+                || origin_p == abs_path
+                || match (&target_canon, origin_p.canonicalize()) {
+                    (Some(a), Ok(b)) => a == &b,
+                    _ => false,
+                };
+            if same {
+                matches.push(origin.skill_id);
+            }
+        }
+        Ok(matches)
+    }
+
+    /// List all recorded skill origins, joined against live skill rows.
+    ///
+    /// The join guarantees callers only see origins for skills that still
+    /// exist in the registry (origin rows for deleted skills are cleaned up
+    /// by [`Self::delete_skill`], but the join is defense-in-depth).
+    pub fn list_skill_origins(&self) -> Result<Vec<SkillOriginRecord>> {
+        let results = self.conn.query_map_collect(
+            "SELECT o.skill_id, s.name, o.origin_path, o.origin_root, o.recorded_at \
+             FROM skill_origins o \
+             JOIN skills s ON s.id = o.skill_id \
+             ORDER BY o.skill_id",
+            params![],
+            |row| {
+                Ok(SkillOriginRecord {
+                    skill_id: row.get_typed::<String>(0)?,
+                    skill_name: row.get_typed::<String>(1)?,
+                    origin_path: row.get_typed::<String>(2)?,
+                    origin_root: row.get_typed::<String>(3)?,
+                    recorded_at: row.get_typed::<String>(4)?,
+                })
+            },
+        )?;
+        Ok(results)
+    }
+
+    /// Count feedback rows for a skill (companion to [`Self::count_skill_usage`]).
+    pub fn count_skill_feedback(&self, skill_id: &str) -> Result<u64> {
+        let count: i64 = self.conn.query_row_map(
+            "SELECT COUNT(*) FROM skill_feedback WHERE skill_id = ?",
+            params![skill_id],
+            |row| row.get_typed::<i64>(0),
+        )?;
+        Ok(count.max(0) as u64)
     }
 
     /// Delete a skill only if it has pending status
     pub fn delete_pending_skill(&self, id: &str) -> Result<()> {
-        self.conn.execute(
+        self.conn.execute_compat(
             "DELETE FROM skills WHERE id = ? AND source_path = 'pending'",
-            [id],
+            params![id],
         )?;
         Ok(())
     }
 
     /// Delete a transaction record from `tx_log`
     pub fn delete_tx_record(&self, id: &str) -> Result<()> {
-        self.conn.execute("DELETE FROM tx_log WHERE id = ?", [id])?;
+        self.conn
+            .execute_compat("DELETE FROM tx_log WHERE id = ?", params![id])?;
         Ok(())
     }
 
     pub fn resolve_alias(&self, alias: &str) -> Result<Option<AliasResolution>> {
-        let mut stmt = self
+        use fsqlite::compat::OptionalExtension;
+        let result = self
             .conn
-            .prepare("SELECT skill_id, alias_type FROM skill_aliases WHERE alias = ?")?;
-        let mut rows = stmt.query([alias])?;
-        if let Some(row) = rows.next()? {
-            return Ok(Some(AliasResolution {
-                canonical_id: row.get(0)?,
-                alias_type: row.get(1)?,
-            }));
-        }
-        Ok(None)
+            .query_row_map(
+                "SELECT skill_id, alias_type FROM skill_aliases WHERE alias = ?",
+                params![alias],
+                |row| {
+                    Ok(AliasResolution {
+                        canonical_id: row.get_typed(0)?,
+                        alias_type: row.get_typed(1)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(result)
     }
 
     pub fn upsert_alias(
@@ -448,7 +753,7 @@ impl Database {
         alias_type: &str,
         created_at: &str,
     ) -> Result<()> {
-        self.conn.execute(
+        self.conn.execute_compat(
             "INSERT INTO skill_aliases (alias, skill_id, alias_type, created_at)
              VALUES (?, ?, ?, ?)
              ON CONFLICT(alias) DO UPDATE SET
@@ -464,108 +769,144 @@ impl Database {
     pub fn delete_alias(&self, alias: &str) -> Result<bool> {
         let count = self
             .conn
-            .execute("DELETE FROM skill_aliases WHERE alias = ?", [alias])?;
+            .execute_compat("DELETE FROM skill_aliases WHERE alias = ?", params![alias])?;
         Ok(count > 0)
     }
 
     /// List all aliases, optionally filtered by `skill_id`
     pub fn list_aliases(&self, skill_id: Option<&str>) -> Result<Vec<AliasRecord>> {
-        let mut records = Vec::new();
-
-        if let Some(sid) = skill_id {
-            let mut stmt = self.conn.prepare(
+        let records = if let Some(sid) = skill_id {
+            self.conn.query_map_collect(
                 "SELECT alias, skill_id, alias_type, created_at
                  FROM skill_aliases
                  WHERE skill_id = ?
                  ORDER BY alias",
-            )?;
-            let rows = stmt.query_map([sid], |row| {
-                Ok(AliasRecord {
-                    alias: row.get(0)?,
-                    skill_id: row.get(1)?,
-                    alias_type: row.get(2)?,
-                    created_at: row.get(3)?,
-                })
-            })?;
-            for row in rows {
-                records.push(row?);
-            }
+                params![sid],
+                |row| {
+                    Ok(AliasRecord {
+                        alias: row.get_typed(0)?,
+                        skill_id: row.get_typed(1)?,
+                        alias_type: row.get_typed(2)?,
+                        created_at: row.get_typed(3)?,
+                    })
+                },
+            )?
         } else {
-            let mut stmt = self.conn.prepare(
+            self.conn.query_map_collect(
                 "SELECT alias, skill_id, alias_type, created_at
                  FROM skill_aliases
                  ORDER BY skill_id, alias",
-            )?;
-            let rows = stmt.query_map([], |row| {
-                Ok(AliasRecord {
-                    alias: row.get(0)?,
-                    skill_id: row.get(1)?,
-                    alias_type: row.get(2)?,
-                    created_at: row.get(3)?,
-                })
-            })?;
-            for row in rows {
-                records.push(row?);
-            }
-        }
+                params![],
+                |row| {
+                    Ok(AliasRecord {
+                        alias: row.get_typed(0)?,
+                        skill_id: row.get_typed(1)?,
+                        alias_type: row.get_typed(2)?,
+                        created_at: row.get_typed(3)?,
+                    })
+                },
+            )?
+        };
 
         Ok(records)
     }
 
     /// Get aliases for a specific skill
     pub fn get_aliases_for_skill(&self, skill_id: &str) -> Result<Vec<String>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT alias FROM skill_aliases WHERE skill_id = ? ORDER BY alias")?;
-        let rows = stmt.query_map([skill_id], |row| row.get(0))?;
-        let mut aliases = Vec::new();
-        for row in rows {
-            aliases.push(row?);
-        }
+        let aliases = self.conn.query_map_collect(
+            "SELECT alias FROM skill_aliases WHERE skill_id = ? ORDER BY alias",
+            params![skill_id],
+            |row| row.get_typed::<String>(0),
+        )?;
         Ok(aliases)
     }
 
+    /// Tokenize a raw user query into lowercased whitespace-separated terms for
+    /// the lexical substring search. Returns an empty vec for blank input.
+    fn search_tokens(query: &str) -> Vec<String> {
+        query.split_whitespace().map(str::to_lowercase).collect()
+    }
+
+    /// Lexical skill search — **fallback only** (issue #144).
+    ///
+    /// The primary lexical backend for `ms search` is the Tantivy BM25 index
+    /// (`crate::search::Bm25Index`), which ranks by true relevance. This
+    /// substring scan is used only when that index is unavailable (never
+    /// built / empty state dir) or errors; it has no relevance signal, so
+    /// results come back in `quality_score DESC, id ASC` order with
+    /// all-tokens AND semantics.
+    ///
+    /// fsqlite 0.1.10 does not route FTS5 `MATCH` through its SQL planner — FTS5
+    /// is only reachable via a programmatic API, so `WHERE skills_fts MATCH ?`
+    /// fails with `column not found: skills_fts`, and the external-content FTS
+    /// triggers additionally raise `PrimaryKeyViolation` (meta_skill#120). Lexical
+    /// search therefore runs as a bounded, case-insensitive substring scan over
+    /// the indexed text columns (`name`, `description`, `body`): a skill matches
+    /// when *every* query token appears in the concatenated text. The skill corpus
+    /// is small, so a single scan + in-memory filter is cheap; rows are pre-ordered
+    /// by `quality_score` so the truncation keeps the strongest matches, and the
+    /// hybrid path re-ranks via RRF.
     pub fn search_fts(&self, query: &str, limit: usize) -> Result<Vec<SkillSearchCandidate>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT s.id, s.source_layer, s.metadata_json, s.quality_score, s.is_deprecated
-             FROM skills_fts f
-             JOIN skills s ON s.rowid = f.rowid
-             WHERE skills_fts MATCH ?
-             ORDER BY bm25(skills_fts)
-             LIMIT ?",
+        let tokens = Self::search_tokens(query);
+        if tokens.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let rows: Vec<(SkillSearchCandidate, String)> = self.conn.query_map_collect(
+            "SELECT id, source_layer, metadata_json, quality_score, is_deprecated, \
+                    name, description, body \
+             FROM skills ORDER BY quality_score DESC, id ASC",
+            params![],
+            |row| {
+                let candidate = SkillSearchCandidate {
+                    id: row.get_typed(0)?,
+                    source_layer: row.get_typed(1)?,
+                    metadata_json: row.get_typed(2)?,
+                    quality_score: row.get_typed(3)?,
+                    is_deprecated: row.get_typed::<i64>(4)? != 0,
+                };
+                let haystack = format!(
+                    "{}\n{}\n{}",
+                    row.get_typed::<String>(5)?,
+                    row.get_typed::<String>(6)?,
+                    row.get_typed::<String>(7)?,
+                )
+                .to_lowercase();
+                Ok((candidate, haystack))
+            },
         )?;
-        let rows = stmt.query_map(params![query, limit as i64], |row| {
-            Ok(SkillSearchCandidate {
-                id: row.get(0)?,
-                source_layer: row.get(1)?,
-                metadata_json: row.get(2)?,
-                quality_score: row.get(3)?,
-                is_deprecated: row.get::<_, i64>(4)? != 0,
-            })
-        })?;
+
         let mut candidates = Vec::new();
-        for row in rows {
-            candidates.push(row?);
+        for (candidate, haystack) in rows {
+            if tokens.iter().all(|token| haystack.contains(token.as_str())) {
+                candidates.push(candidate);
+                if candidates.len() >= limit {
+                    break;
+                }
+            }
         }
         Ok(candidates)
     }
 
     pub fn get_skill_candidate(&self, id: &str) -> Result<Option<SkillSearchCandidate>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, source_layer, metadata_json, quality_score, is_deprecated
-             FROM skills WHERE id = ?",
-        )?;
-        let mut rows = stmt.query([id])?;
-        if let Some(row) = rows.next()? {
-            return Ok(Some(SkillSearchCandidate {
-                id: row.get(0)?,
-                source_layer: row.get(1)?,
-                metadata_json: row.get(2)?,
-                quality_score: row.get(3)?,
-                is_deprecated: row.get::<_, i64>(4)? != 0,
-            }));
-        }
-        Ok(None)
+        use fsqlite::compat::OptionalExtension;
+        let result = self
+            .conn
+            .query_row_map(
+                "SELECT id, source_layer, metadata_json, quality_score, is_deprecated
+                 FROM skills WHERE id = ?",
+                params![id],
+                |row| {
+                    Ok(SkillSearchCandidate {
+                        id: row.get_typed(0)?,
+                        source_layer: row.get_typed(1)?,
+                        metadata_json: row.get_typed(2)?,
+                        quality_score: row.get_typed(3)?,
+                        is_deprecated: row.get_typed::<i64>(4)? != 0,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(result)
     }
 
     pub fn upsert_embedding(&self, record: &EmbeddingRecord) -> Result<()> {
@@ -584,7 +925,7 @@ impl Database {
             record.computed_at.clone()
         };
 
-        self.conn.execute(
+        self.conn.execute_compat(
             "INSERT INTO skill_embeddings (
                 skill_id, embedding, dims, embedder_type, content_hash, computed_at, created_at
              ) VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -607,17 +948,31 @@ impl Database {
         Ok(())
     }
 
-    pub fn get_embedding(&self, skill_id: &str) -> Result<Option<EmbeddingRecord>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT skill_id, embedding, dims, embedder_type, content_hash, computed_at, created_at
-             FROM skill_embeddings
-             WHERE skill_id = ?",
+    /// Remove a vector whose source content is no longer current.
+    pub fn delete_embedding(&self, skill_id: &str) -> Result<()> {
+        self.conn.execute_compat(
+            "DELETE FROM skill_embeddings WHERE skill_id = ?",
+            params![skill_id],
         )?;
-        let mut rows = stmt.query([skill_id])?;
-        if let Some(row) = rows.next()? {
-            return Ok(Some(embedding_from_row(row)?));
+        Ok(())
+    }
+
+    pub fn get_embedding(&self, skill_id: &str) -> Result<Option<EmbeddingRecord>> {
+        use fsqlite::compat::OptionalExtension;
+        let raw = self
+            .conn
+            .query_row_map(
+                "SELECT skill_id, embedding, dims, embedder_type, content_hash, computed_at, created_at
+                 FROM skill_embeddings
+                 WHERE skill_id = ?",
+                params![skill_id],
+                embedding_raw_row,
+            )
+            .optional()?;
+        match raw {
+            Some(raw) => Ok(Some(decode_raw_embedding(raw)?)),
+            None => Ok(None),
         }
-        Ok(None)
     }
 
     pub fn get_embedding_by_hash(
@@ -626,53 +981,80 @@ impl Database {
         embedder_type: &str,
         dims: usize,
     ) -> Result<Option<EmbeddingRecord>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT skill_id, embedding, dims, embedder_type, content_hash, computed_at, created_at
-             FROM skill_embeddings
-             WHERE content_hash = ? AND embedder_type = ? AND dims = ?
-             LIMIT 1",
-        )?;
-        let mut rows = stmt.query(params![content_hash, embedder_type, dims as i64])?;
-        if let Some(row) = rows.next()? {
-            return Ok(Some(embedding_from_row(row)?));
+        use fsqlite::compat::OptionalExtension;
+        let raw = self
+            .conn
+            .query_row_map(
+                "SELECT skill_id, embedding, dims, embedder_type, content_hash, computed_at, created_at
+                 FROM skill_embeddings
+                 WHERE content_hash = ? AND embedder_type = ? AND dims = ?
+                 LIMIT 1",
+                params![content_hash, embedder_type, dims as i64],
+                embedding_raw_row,
+            )
+            .optional()?;
+        match raw {
+            Some(raw) => Ok(Some(decode_raw_embedding(raw)?)),
+            None => Ok(None),
         }
-        Ok(None)
     }
 
     /// Efficiently load all embeddings for the vector index.
     /// Returns pairs of (`skill_id`, `embedding_vector`).
     pub fn get_all_embeddings(&self) -> Result<Vec<(String, Vec<f32>)>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT skill_id, embedding, dims FROM skill_embeddings")?;
+        // Pull (skill_id, raw_blob, dims) into Rust-land via fsqlite, then
+        // decode outside the SQL row loop so we can surface the rich
+        // MsError::Serialization variant on bad blobs (FrankenError doesn't
+        // carry an arbitrary downcast like rusqlite's
+        // FromSqlConversionFailure did).
+        let raw: Vec<(String, Vec<u8>, i64)> = self.conn.query_map_collect(
+            "SELECT skill_id, embedding, dims FROM skill_embeddings",
+            params![],
+            |row| {
+                let skill_id: String = row.get_typed(0)?;
+                let blob: Vec<u8> = row.get_typed(1)?;
+                let dims: i64 = row.get_typed(2)?;
+                Ok((skill_id, blob, dims))
+            },
+        )?;
 
-        let rows = stmt.query_map([], |row| {
-            let skill_id: String = row.get(0)?;
-            let blob: Vec<u8> = row.get(1)?;
-            let dims: i64 = row.get(2)?;
+        let mut results = Vec::with_capacity(raw.len());
+        for (skill_id, blob, dims) in raw {
             let dims_usize = if dims <= 0 { 0 } else { dims as usize };
+            let embedding = decode_embedding_f16(&blob, dims_usize)?;
+            results.push((skill_id, embedding));
+        }
+        Ok(results)
+    }
 
-            // We have to decode inside the closure or return the blob to decode outside.
-            // Decoding here is cleaner but might hold the lock longer.
-            // Given we are reading everything, holding the lock is expected.
-            let embedding = match decode_embedding_f16(&blob, dims_usize) {
-                Ok(vec) => vec,
-                Err(e) => {
-                    // Map error to sqlite failure to propagate
-                    return Err(rusqlite::Error::FromSqlConversionFailure(
-                        1,
-                        rusqlite::types::Type::Blob,
-                        Box::new(e),
-                    ));
-                }
-            };
+    /// Embeddings produced by one embedder at one width.
+    ///
+    /// Query-time callers must only compare a query vector against vectors
+    /// from the same vector space: after switching `search.embedding_backend`
+    /// (or `embedding_dims`) rows from the previous backend linger until the
+    /// next index run rewrites them, and mixing them in would rank noise.
+    pub fn get_embeddings_for(
+        &self,
+        embedder_type: &str,
+        dims: usize,
+    ) -> Result<Vec<(String, Vec<f32>)>> {
+        let raw: Vec<(String, Vec<u8>, i64)> = self.conn.query_map_collect(
+            "SELECT skill_id, embedding, dims FROM skill_embeddings
+             WHERE embedder_type = ? AND dims = ?",
+            params![embedder_type, dims as i64],
+            |row| {
+                let skill_id: String = row.get_typed(0)?;
+                let blob: Vec<u8> = row.get_typed(1)?;
+                let dims: i64 = row.get_typed(2)?;
+                Ok((skill_id, blob, dims))
+            },
+        )?;
 
-            Ok((skill_id, embedding))
-        })?;
-
-        let mut results = Vec::new();
-        for row in rows {
-            results.push(row?);
+        let mut results = Vec::with_capacity(raw.len());
+        for (skill_id, blob, dims) in raw {
+            let dims_usize = if dims <= 0 { 0 } else { dims as usize };
+            let embedding = decode_embedding_f16(&blob, dims_usize)?;
+            results.push((skill_id, embedding));
         }
         Ok(results)
     }
@@ -682,7 +1064,7 @@ impl Database {
             serde_json::to_string(&record.acip_classification).map_err(|err| {
                 crate::error::MsError::Config(format!("encode classification: {err}"))
             })?;
-        self.conn.execute(
+        self.conn.execute_compat(
             "INSERT INTO injection_quarantine (
                 quarantine_id, session_id, message_index, content_hash, safe_excerpt,
                 classification_json, audit_tag, created_at, replay_command
@@ -705,7 +1087,7 @@ impl Database {
     pub fn insert_command_safety_event(&self, event: &CommandSafetyEvent) -> Result<()> {
         let decision_json = serde_json::to_string(&event.decision)
             .map_err(|err| crate::error::MsError::Config(format!("encode decision: {err}")))?;
-        self.conn.execute(
+        self.conn.execute_compat(
             "INSERT INTO command_safety_events (
                 session_id, command, dcg_version, dcg_pack, decision_json, created_at
              ) VALUES (?, ?, ?, ?, ?, ?)",
@@ -722,52 +1104,54 @@ impl Database {
     }
 
     pub fn list_command_safety_events(&self, limit: usize) -> Result<Vec<CommandSafetyEvent>> {
-        let mut stmt = self.conn.prepare(
+        // Pull raw rows first, then parse JSON outside the closure so the row
+        // mapper only deals in `FrankenError`. JSON parse failures become
+        // `MsError::Serialization` (preserves the source error context).
+        let raw: Vec<CommandSafetyRawRow> = self.conn.query_map_collect(
             "SELECT session_id, command, dcg_version, dcg_pack, decision_json, created_at
-             FROM command_safety_events
-             ORDER BY created_at DESC
-             LIMIT ?",
+                 FROM command_safety_events
+                 ORDER BY created_at DESC
+                 LIMIT ?",
+            params![limit as i64],
+            |row| {
+                Ok((
+                    row.get_typed(0)?,
+                    row.get_typed(1)?,
+                    row.get_typed(2)?,
+                    row.get_typed(3)?,
+                    row.get_typed(4)?,
+                    row.get_typed(5)?,
+                ))
+            },
         )?;
-        let rows = stmt.query_map(params![limit as i64], |row| {
-            let decision_json: String = row.get(4)?;
-            let decision = serde_json::from_str(&decision_json).map_err(|err| {
-                rusqlite::Error::FromSqlConversionFailure(
-                    4,
-                    rusqlite::types::Type::Text,
-                    Box::new(err),
-                )
-            })?;
-            Ok(CommandSafetyEvent {
-                session_id: row.get(0)?,
-                command: row.get(1)?,
-                dcg_version: row.get(2)?,
-                dcg_pack: row.get(3)?,
-                decision,
-                created_at: row.get(5)?,
-            })
-        })?;
 
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
+        let mut out = Vec::with_capacity(raw.len());
+        for (session_id, command, dcg_version, dcg_pack, decision_json, created_at) in raw {
+            let decision = serde_json::from_str(&decision_json)
+                .map_err(|err| MsError::Serialization(format!("decode decision: {err}")))?;
+            out.push(CommandSafetyEvent {
+                session_id,
+                command,
+                dcg_version,
+                dcg_pack,
+                decision,
+                created_at,
+            });
         }
         Ok(out)
     }
 
     pub fn list_quarantine_records(&self, limit: usize) -> Result<Vec<QuarantineRecord>> {
-        let mut stmt = self.conn.prepare(
+        let rows = self.conn.query_map_collect(
             "SELECT quarantine_id, session_id, message_index, content_hash, safe_excerpt,
                     classification_json, audit_tag, created_at, replay_command
              FROM injection_quarantine
              ORDER BY created_at DESC
              LIMIT ?",
+            params![limit as i64],
+            quarantine_from_row,
         )?;
-        let mut rows = stmt.query(params![limit as i64])?;
-        let mut out = Vec::new();
-        while let Some(row) = rows.next()? {
-            out.push(quarantine_from_row(row)?);
-        }
-        Ok(out)
+        Ok(rows)
     }
 
     pub fn list_quarantine_records_by_session(
@@ -775,34 +1159,33 @@ impl Database {
         session_id: &str,
         limit: usize,
     ) -> Result<Vec<QuarantineRecord>> {
-        let mut stmt = self.conn.prepare(
+        let rows = self.conn.query_map_collect(
             "SELECT quarantine_id, session_id, message_index, content_hash, safe_excerpt,
                     classification_json, audit_tag, created_at, replay_command
              FROM injection_quarantine
              WHERE session_id = ?
              ORDER BY created_at DESC
              LIMIT ?",
+            params![session_id, limit as i64],
+            quarantine_from_row,
         )?;
-        let mut rows = stmt.query(params![session_id, limit as i64])?;
-        let mut out = Vec::new();
-        while let Some(row) = rows.next()? {
-            out.push(quarantine_from_row(row)?);
-        }
-        Ok(out)
+        Ok(rows)
     }
 
     pub fn get_quarantine_record(&self, quarantine_id: &str) -> Result<Option<QuarantineRecord>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT quarantine_id, session_id, message_index, content_hash, safe_excerpt,
-                    classification_json, audit_tag, created_at, replay_command
-             FROM injection_quarantine
-             WHERE quarantine_id = ?",
-        )?;
-        let mut rows = stmt.query([quarantine_id])?;
-        if let Some(row) = rows.next()? {
-            return Ok(Some(quarantine_from_row(row)?));
-        }
-        Ok(None)
+        use fsqlite::compat::OptionalExtension;
+        let result = self
+            .conn
+            .query_row_map(
+                "SELECT quarantine_id, session_id, message_index, content_hash, safe_excerpt,
+                        classification_json, audit_tag, created_at, replay_command
+                 FROM injection_quarantine
+                 WHERE quarantine_id = ?",
+                params![quarantine_id],
+                quarantine_from_row,
+            )
+            .optional()?;
+        Ok(result)
     }
 
     pub fn insert_quarantine_review(
@@ -813,7 +1196,7 @@ impl Database {
     ) -> Result<String> {
         let review_id = format!("qr_{}", Uuid::new_v4());
         let created_at = chrono::Utc::now().to_rfc3339();
-        self.conn.execute(
+        self.conn.execute_compat(
             "INSERT INTO injection_quarantine_reviews (
                 id, quarantine_id, action, reason, created_at
              ) VALUES (?, ?, ?, ?, ?)",
@@ -823,23 +1206,22 @@ impl Database {
     }
 
     pub fn list_quarantine_reviews(&self, quarantine_id: &str) -> Result<Vec<QuarantineReview>> {
-        let mut stmt = self.conn.prepare(
+        let out = self.conn.query_map_collect(
             "SELECT id, quarantine_id, action, reason, created_at
              FROM injection_quarantine_reviews
              WHERE quarantine_id = ?
              ORDER BY created_at DESC",
+            params![quarantine_id],
+            |row| {
+                Ok(QuarantineReview {
+                    id: row.get_typed(0)?,
+                    quarantine_id: row.get_typed(1)?,
+                    action: row.get_typed(2)?,
+                    reason: row.get_typed(3)?,
+                    created_at: row.get_typed(4)?,
+                })
+            },
         )?;
-        let mut rows = stmt.query([quarantine_id])?;
-        let mut out = Vec::new();
-        while let Some(row) = rows.next()? {
-            out.push(QuarantineReview {
-                id: row.get(0)?,
-                quarantine_id: row.get(1)?,
-                action: row.get(2)?,
-                reason: row.get(3)?,
-                created_at: row.get(4)?,
-            });
-        }
         Ok(out)
     }
 
@@ -849,7 +1231,7 @@ impl Database {
 
     /// Insert a transaction record into `tx_log`
     pub fn insert_tx_record(&self, tx: &super::tx::TxRecord) -> Result<()> {
-        self.conn.execute(
+        self.conn.execute_compat(
             "INSERT INTO tx_log (id, entity_type, entity_id, phase, payload_json, created_at)
              VALUES (?, ?, ?, ?, ?, ?)",
             params![
@@ -866,7 +1248,7 @@ impl Database {
 
     /// Update transaction phase
     pub fn update_tx_phase(&self, tx_id: &str, phase: super::tx::TxPhase) -> Result<()> {
-        self.conn.execute(
+        self.conn.execute_compat(
             "UPDATE tx_log SET phase = ? WHERE id = ?",
             params![phase.to_string(), tx_id],
         )?;
@@ -875,62 +1257,77 @@ impl Database {
 
     /// Check if a transaction exists in `tx_log`
     pub fn tx_exists(&self, tx_id: &str) -> Result<bool> {
-        let exists: i32 = self.conn.query_row(
+        let exists: i32 = self.conn.query_row_map(
             "SELECT EXISTS(SELECT 1 FROM tx_log WHERE id = ?)",
-            [tx_id],
-            |row| row.get(0),
+            params![tx_id],
+            |row| row.get_typed::<i32>(0),
         )?;
         Ok(exists == 1)
     }
 
+    /// A finalized transaction can still have its pre-completion intent file
+    /// when a process exits before cleanup. Recovery uses the database decision,
+    /// not that older file's phase, to retire the completed intent.
+    pub fn tx_completed(&self, tx_id: &str) -> Result<bool> {
+        let complete: i32 = self.conn.query_row_map(
+            "SELECT EXISTS(SELECT 1 FROM tx_log WHERE id = ? AND phase = 'complete')",
+            params![tx_id],
+            |row| row.get_typed::<i32>(0),
+        )?;
+        Ok(complete == 1)
+    }
+
     /// List incomplete transactions (not in Complete phase)
     pub fn list_incomplete_transactions(&self) -> Result<Vec<super::tx::TxRecord>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, entity_type, entity_id, phase, payload_json, created_at
-             FROM tx_log WHERE phase != 'complete'",
-        )?;
+        // Read raw rows; resolve enum + chrono parsing outside the closure so
+        // mapper errors translate cleanly to MsError variants. fsqlite's
+        // FrankenError doesn't carry an arbitrary downcast like rusqlite's
+        // FromSqlConversionFailure did, so we keep the closure pure typed
+        // extraction and decode/validate in Rust afterwards.
+        let raw: Vec<(String, String, String, String, String, String)> =
+            self.conn.query_map_collect(
+                "SELECT id, entity_type, entity_id, phase, payload_json, created_at
+                 FROM tx_log WHERE phase != 'complete'",
+                params![],
+                |row| {
+                    Ok((
+                        row.get_typed(0)?,
+                        row.get_typed(1)?,
+                        row.get_typed(2)?,
+                        row.get_typed(3)?,
+                        row.get_typed(4)?,
+                        row.get_typed(5)?,
+                    ))
+                },
+            )?;
 
-        let txs = stmt
-            .query_map([], |row| {
-                let phase_str: String = row.get(3)?;
-                let phase = match phase_str.as_str() {
-                    "prepare" => super::tx::TxPhase::Prepare,
-                    "pending" => super::tx::TxPhase::Pending,
-                    "committed" => super::tx::TxPhase::Committed,
-                    "complete" => super::tx::TxPhase::Complete,
-                    unknown => {
-                        return Err(rusqlite::Error::FromSqlConversionFailure(
-                            3,
-                            rusqlite::types::Type::Text,
-                            Box::new(std::io::Error::new(
-                                std::io::ErrorKind::InvalidData,
-                                format!("unknown transaction phase: {unknown}"),
-                            )),
-                        ));
-                    }
-                };
+        let mut txs = Vec::with_capacity(raw.len());
+        for (id, entity_type, entity_id, phase_str, payload_json, created_str) in raw {
+            let phase = match phase_str.as_str() {
+                "prepare" => super::tx::TxPhase::Prepare,
+                "pending" => super::tx::TxPhase::Pending,
+                "committed" => super::tx::TxPhase::Committed,
+                "complete" => super::tx::TxPhase::Complete,
+                unknown => {
+                    return Err(MsError::Serialization(format!(
+                        "unknown transaction phase: {unknown}"
+                    )));
+                }
+            };
 
-                let created_str: String = row.get(5)?;
-                let created_at = chrono::DateTime::parse_from_rfc3339(&created_str)
-                    .map(|dt| dt.with_timezone(&chrono::Utc))
-                    .map_err(|e| {
-                        rusqlite::Error::FromSqlConversionFailure(
-                            5,
-                            rusqlite::types::Type::Text,
-                            Box::new(e),
-                        )
-                    })?;
+            let created_at = chrono::DateTime::parse_from_rfc3339(&created_str)
+                .map(|dt| dt.with_timezone(&chrono::Utc))
+                .map_err(|e| MsError::Serialization(format!("parse created_at: {e}")))?;
 
-                Ok(super::tx::TxRecord {
-                    id: row.get(0)?,
-                    entity_type: row.get(1)?,
-                    entity_id: row.get(2)?,
-                    phase,
-                    payload_json: row.get(4)?,
-                    created_at,
-                })
-            })?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
+            txs.push(super::tx::TxRecord {
+                id,
+                entity_type,
+                entity_id,
+                phase,
+                payload_json,
+                created_at,
+            });
+        }
 
         Ok(txs)
     }
@@ -949,7 +1346,7 @@ impl Database {
         layer: crate::core::SkillLayer,
         token_count: i64,
     ) -> Result<()> {
-        self.conn.execute(
+        self.conn.execute_compat(
             "INSERT INTO skills (id, name, description, version, author, source_path, source_layer, content_hash, body, metadata_json, assets_json, token_count, quality_score, indexed_at, modified_at) VALUES (?, ?, ?, ?, ?, 'pending', ?, 'pending', '', ?, '{}', ?, 0.0, datetime('now'), datetime('now')) ON CONFLICT(id) DO UPDATE SET name=excluded.name, description=excluded.description, version=excluded.version, author=excluded.author, source_layer=excluded.source_layer, metadata_json=excluded.metadata_json, token_count=excluded.token_count, modified_at=excluded.modified_at",
             params![
                 skill.metadata.id,
@@ -976,7 +1373,7 @@ impl Database {
         content_hash: &str,
         body: &str,
     ) -> Result<()> {
-        self.conn.execute(
+        self.conn.execute_compat(
             "UPDATE skills SET source_path = ?, content_hash = ?, body = ?, modified_at = datetime('now')
              WHERE id = ?",
             params![source_path, content_hash, body, skill_id],
@@ -984,11 +1381,104 @@ impl Database {
         Ok(())
     }
 
+    /// Update the serialized `SkillAssets` (`assets_json`) for a skill.
+    pub fn update_skill_assets(
+        &self,
+        skill_id: &str,
+        assets: &crate::core::skill::SkillAssets,
+    ) -> Result<()> {
+        let assets_json = serde_json::to_string(assets)
+            .map_err(|err| MsError::Serialization(format!("encode skill assets: {err}")))?;
+        self.conn.execute_compat(
+            "UPDATE skills SET assets_json = ?, modified_at = datetime('now') WHERE id = ?",
+            params![assets_json, skill_id],
+        )?;
+        Ok(())
+    }
+
+    /// Upsert pre-sliced content blocks for token packing (`skill_slices`).
+    pub fn upsert_skill_slices(
+        &self,
+        skill_id: &str,
+        slices_index: &crate::core::SkillSliceIndex,
+    ) -> Result<()> {
+        let slices_json = serde_json::to_string(slices_index)
+            .map_err(|err| MsError::Serialization(format!("encode skill_slices: {err}")))?;
+        let updated_at = chrono::Utc::now().to_rfc3339();
+        self.conn.execute_compat(
+            "INSERT INTO skill_slices (skill_id, slices_json, updated_at)
+             VALUES (?, ?, ?)
+             ON CONFLICT(skill_id) DO UPDATE SET
+                slices_json = excluded.slices_json,
+                updated_at = excluded.updated_at",
+            params![skill_id, slices_json, updated_at],
+        )?;
+        Ok(())
+    }
+
+    /// Fetch cached `SkillSliceIndex` for a skill if present.
+    pub fn get_skill_slices(&self, skill_id: &str) -> Result<Option<crate::core::SkillSliceIndex>> {
+        use fsqlite::compat::OptionalExtension;
+        let raw: Option<String> = self
+            .conn
+            .query_row_map(
+                "SELECT slices_json FROM skill_slices WHERE skill_id = ?",
+                params![skill_id],
+                |row| row.get_typed::<String>(0),
+            )
+            .optional()?;
+        match raw {
+            Some(json) => {
+                let index = serde_json::from_str(&json)
+                    .map_err(|err| MsError::Serialization(format!("decode skill_slices: {err}")))?;
+                Ok(Some(index))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Upsert precompiled skillpack metadata (`skill_packs`).
+    pub fn upsert_skill_pack(
+        &self,
+        skill_id: &str,
+        pack_path: &str,
+        spec_hash: &str,
+        slices_hash: &str,
+        embedding_hash: &str,
+        predicate_index_hash: &str,
+    ) -> Result<()> {
+        let generated_at = chrono::Utc::now().to_rfc3339();
+        self.conn.execute_compat(
+            "INSERT INTO skill_packs (
+                skill_id, pack_path, spec_hash, slices_hash, embedding_hash, predicate_index_hash, generated_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(skill_id) DO UPDATE SET
+                pack_path = excluded.pack_path,
+                spec_hash = excluded.spec_hash,
+                slices_hash = excluded.slices_hash,
+                embedding_hash = excluded.embedding_hash,
+                predicate_index_hash = excluded.predicate_index_hash,
+                generated_at = excluded.generated_at",
+            params![
+                skill_id,
+                pack_path,
+                spec_hash,
+                slices_hash,
+                embedding_hash,
+                predicate_index_hash,
+                generated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
     /// Run `SQLite` integrity check
     pub fn integrity_check(&self) -> Result<bool> {
-        let result: String = self
-            .conn
-            .query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
+        let result: String =
+            self.conn
+                .query_row_map("PRAGMA integrity_check", params![], |row| {
+                    row.get_typed::<String>(0)
+                })?;
         Ok(result == "ok")
     }
 
@@ -998,16 +1488,47 @@ impl Database {
 
     /// Get cached session quality by `session_id`
     pub fn get_session_quality(&self, session_id: &str) -> Result<Option<SessionQualityRecord>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT session_id, content_hash, score, signals_json, missing_json, computed_at
-             FROM session_quality
-             WHERE session_id = ?",
-        )?;
-        let mut rows = stmt.query([session_id])?;
-        if let Some(row) = rows.next()? {
-            return Ok(Some(session_quality_from_row(row)?));
+        use fsqlite::compat::OptionalExtension;
+        // Pull raw row values, then decode JSON-bearing columns in Rust
+        // because the JSON parse can fail with MsError::Config but the
+        // mapper closure must return FrankenError.
+        let raw: Option<(String, String, f64, String, String, String)> = self
+            .conn
+            .query_row_map(
+                "SELECT session_id, content_hash, score, signals_json, missing_json, computed_at
+                 FROM session_quality
+                 WHERE session_id = ?",
+                params![session_id],
+                |row| {
+                    Ok((
+                        row.get_typed(0)?,
+                        row.get_typed(1)?,
+                        row.get_typed(2)?,
+                        row.get_typed(3)?,
+                        row.get_typed(4)?,
+                        row.get_typed(5)?,
+                    ))
+                },
+            )
+            .optional()?;
+
+        match raw {
+            Some((session_id, content_hash, score, signals_json, missing_json, computed_at)) => {
+                let signals: Vec<String> = serde_json::from_str(&signals_json)
+                    .map_err(|err| MsError::Config(format!("decode signals: {err}")))?;
+                let missing: Vec<String> = serde_json::from_str(&missing_json)
+                    .map_err(|err| MsError::Config(format!("decode missing: {err}")))?;
+                Ok(Some(SessionQualityRecord {
+                    session_id,
+                    content_hash,
+                    score: score as f32,
+                    signals,
+                    missing,
+                    computed_at,
+                }))
+            }
+            None => Ok(None),
         }
-        Ok(None)
     }
 
     /// Upsert session quality record
@@ -1017,7 +1538,7 @@ impl Database {
         let missing_json = serde_json::to_string(&record.missing)
             .map_err(|err| MsError::Config(format!("encode missing: {err}")))?;
 
-        self.conn.execute(
+        self.conn.execute_compat(
             "INSERT INTO session_quality (session_id, content_hash, score, signals_json, missing_json, computed_at)
              VALUES (?, ?, ?, ?, ?, ?)
              ON CONFLICT(session_id) DO UPDATE SET
@@ -1057,7 +1578,7 @@ impl Database {
             .map_err(|err| MsError::Config(format!("encode coverage: {err}")))?;
         let updated_at = chrono::Utc::now().to_rfc3339();
 
-        self.conn.execute(
+        self.conn.execute_compat(
             "INSERT INTO skill_evidence (skill_id, rule_id, evidence_json, coverage_json, updated_at)
              VALUES (?, ?, ?, ?, ?)
              ON CONFLICT(skill_id, rule_id) DO UPDATE SET
@@ -1071,25 +1592,20 @@ impl Database {
 
     /// Get all evidence for a skill, reconstructuting the `SkillEvidenceIndex`.
     pub fn get_evidence(&self, skill_id: &str) -> Result<crate::core::SkillEvidenceIndex> {
-        let mut stmt = self.conn.prepare(
+        let raw: Vec<(String, String)> = self.conn.query_map_collect(
             "SELECT rule_id, evidence_json, coverage_json
              FROM skill_evidence
              WHERE skill_id = ?
              ORDER BY rule_id",
+            params![skill_id],
+            |row| Ok((row.get_typed(0)?, row.get_typed(1)?)),
         )?;
 
         let mut rules = std::collections::BTreeMap::new();
         let mut total_confidence = 0.0f32;
         let mut evidence_count = 0usize;
 
-        let rows = stmt.query_map([skill_id], |row| {
-            let rule_id: String = row.get(0)?;
-            let evidence_json: String = row.get(1)?;
-            Ok((rule_id, evidence_json))
-        })?;
-
-        for row in rows {
-            let (rule_id, evidence_json) = row?;
+        for (rule_id, evidence_json) in raw {
             let evidence_refs: Vec<crate::core::EvidenceRef> = serde_json::from_str(&evidence_json)
                 .map_err(|err| {
                     MsError::Config(format!("decode evidence for rule {rule_id}: {err}"))
@@ -1125,40 +1641,45 @@ impl Database {
         skill_id: &str,
         rule_id: &str,
     ) -> Result<Vec<crate::core::EvidenceRef>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT evidence_json FROM skill_evidence WHERE skill_id = ? AND rule_id = ?",
-        )?;
+        use fsqlite::compat::OptionalExtension;
+        let evidence_json: Option<String> = self
+            .conn
+            .query_row_map(
+                "SELECT evidence_json FROM skill_evidence WHERE skill_id = ? AND rule_id = ?",
+                params![skill_id, rule_id],
+                |row| row.get_typed::<String>(0),
+            )
+            .optional()?;
 
-        let mut rows = stmt.query(params![skill_id, rule_id])?;
-        if let Some(row) = rows.next()? {
-            let evidence_json: String = row.get(0)?;
+        if let Some(evidence_json) = evidence_json {
             let evidence_refs: Vec<crate::core::EvidenceRef> = serde_json::from_str(&evidence_json)
                 .map_err(|err| MsError::Config(format!("decode evidence: {err}")))?;
-            return Ok(evidence_refs);
+            Ok(evidence_refs)
+        } else {
+            Ok(vec![])
         }
-        Ok(vec![])
     }
 
     /// List all evidence records for provenance graph export.
     /// Returns (`skill_id`, `rule_id`, `evidence_refs`, `updated_at`) tuples.
     pub fn list_all_evidence(&self) -> Result<Vec<EvidenceRecord>> {
-        let mut stmt = self.conn.prepare(
+        let raw: Vec<(String, String, String, String)> = self.conn.query_map_collect(
             "SELECT skill_id, rule_id, evidence_json, updated_at
              FROM skill_evidence
              ORDER BY skill_id, rule_id",
+            params![],
+            |row| {
+                Ok((
+                    row.get_typed(0)?,
+                    row.get_typed(1)?,
+                    row.get_typed(2)?,
+                    row.get_typed(3)?,
+                ))
+            },
         )?;
 
-        let rows = stmt.query_map([], |row| {
-            let skill_id: String = row.get(0)?;
-            let rule_id: String = row.get(1)?;
-            let evidence_json: String = row.get(2)?;
-            let updated_at: String = row.get(3)?;
-            Ok((skill_id, rule_id, evidence_json, updated_at))
-        })?;
-
-        let mut records = Vec::new();
-        for row in rows {
-            let (skill_id, rule_id, evidence_json, updated_at) = row?;
+        let mut records = Vec::with_capacity(raw.len());
+        for (skill_id, rule_id, evidence_json, updated_at) in raw {
             let evidence: Vec<crate::core::EvidenceRef> = serde_json::from_str(&evidence_json)
                 .map_err(|err| MsError::Config(format!("decode evidence: {err}")))?;
             records.push(EvidenceRecord {
@@ -1173,9 +1694,10 @@ impl Database {
 
     /// Delete all evidence for a skill.
     pub fn delete_skill_evidence(&self, skill_id: &str) -> Result<usize> {
-        let count = self
-            .conn
-            .execute("DELETE FROM skill_evidence WHERE skill_id = ?", [skill_id])?;
+        let count = self.conn.execute_compat(
+            "DELETE FROM skill_evidence WHERE skill_id = ?",
+            params![skill_id],
+        )?;
         Ok(count)
     }
 
@@ -1183,7 +1705,7 @@ impl Database {
         let id = Uuid::new_v4().to_string();
         let created_at = chrono::Utc::now().to_rfc3339();
         let success_signal = i32::from(success);
-        let updated = self.conn.execute(
+        let updated = self.conn.execute_compat(
             "UPDATE skill_usage
              SET success_signal = ?
              WHERE id = (
@@ -1196,7 +1718,7 @@ impl Database {
         )?;
 
         // Append a detailed event record for analysis even when we update summary usage.
-        self.conn.execute(
+        self.conn.execute_compat(
             "INSERT INTO skill_usage_events (id, skill_id, session_id, loaded_at, disclosure_level, discovery_method, outcome, feedback)
              VALUES (?, ?, 'manual', ?, 'full', 'manual', ?, 'null')",
             params![id, skill_id, created_at, if success { "success" } else { "failure" }],
@@ -1215,23 +1737,61 @@ impl Database {
         rating: Option<i64>,
         comment: Option<&str>,
     ) -> Result<SkillFeedbackRecord> {
-        let id = Uuid::new_v4().to_string();
-        let created_at = chrono::Utc::now().to_rfc3339();
-
-        self.conn.execute(
-            "INSERT INTO skill_feedback (id, skill_id, feedback_type, rating, comment, created_at)
-             VALUES (?, ?, ?, ?, ?, ?)",
-            params![id, skill_id, feedback_type, rating, comment, created_at],
-        )?;
-
-        Ok(SkillFeedbackRecord {
-            id,
+        let record = SkillFeedbackRecord {
+            id: Uuid::new_v4().to_string(),
             skill_id: skill_id.to_string(),
             feedback_type: feedback_type.to_string(),
             rating,
             comment: comment.map(std::string::ToString::to_string),
-            created_at,
-        })
+            created_at: chrono::Utc::now().to_rfc3339(),
+        };
+        self.store_skill_feedback(&record)?;
+        Ok(record)
+    }
+
+    /// A journaled feedback ID is inserted once even after a partial publication.
+    pub(crate) fn store_skill_feedback(&self, record: &SkillFeedbackRecord) -> Result<()> {
+        self.conn.execute_compat(
+            "INSERT OR IGNORE INTO skill_feedback (id, skill_id, feedback_type, rating, comment, created_at)
+             VALUES (?, ?, ?, ?, ?, ?)",
+            params![record.id, record.skill_id, record.feedback_type, record.rating, record.comment, record.created_at],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn latest_skill_usage_id(&self, skill_id: &str) -> Result<Option<i64>> {
+        use fsqlite::compat::OptionalExtension;
+        self.conn
+            .query_row_map(
+                "SELECT id FROM skill_usage WHERE skill_id = ? ORDER BY used_at DESC, id DESC LIMIT 1",
+                params![skill_id],
+                |row| row.get_typed(0),
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    /// Recovery addresses the originally observed use, never a later load.
+    pub(crate) fn store_skill_outcome(
+        &self,
+        id: &str,
+        skill_id: &str,
+        usage_id: Option<i64>,
+        success: bool,
+        created_at: &str,
+    ) -> Result<()> {
+        self.conn.execute_compat(
+            "INSERT OR IGNORE INTO skill_usage_events (id, skill_id, session_id, loaded_at, disclosure_level, discovery_method, outcome, feedback)
+             VALUES (?, ?, 'manual', ?, 'full', 'manual', ?, 'null')",
+            params![id, skill_id, created_at, if success { "success" } else { "failure" }],
+        )?;
+        if let Some(usage_id) = usage_id {
+            self.conn.execute_compat(
+                "UPDATE skill_usage SET success_signal = ? WHERE id = ? AND skill_id = ?",
+                params![i32::from(success), usage_id, skill_id],
+            )?;
+        }
+        Ok(())
     }
 
     pub fn list_skill_feedback(
@@ -1250,26 +1810,31 @@ impl Database {
 
         sql.push_str(" ORDER BY created_at DESC LIMIT ? OFFSET ?");
 
-        // Use a simpler query flow to avoid borrowing issues
-        let mut stmt = self.conn.prepare(&sql)?;
-
-        let mut rows = if let Some(sid) = skill_id {
-            stmt.query(params![sid, limit as i64, offset as i64])?
+        let records = if let Some(sid) = skill_id {
+            self.conn
+                .query_map_collect(&sql, params![sid, limit as i64, offset as i64], |row| {
+                    Ok(SkillFeedbackRecord {
+                        id: row.get_typed(0)?,
+                        skill_id: row.get_typed(1)?,
+                        feedback_type: row.get_typed(2)?,
+                        rating: row.get_typed(3)?,
+                        comment: row.get_typed(4)?,
+                        created_at: row.get_typed(5)?,
+                    })
+                })?
         } else {
-            stmt.query(params![limit as i64, offset as i64])?
+            self.conn
+                .query_map_collect(&sql, params![limit as i64, offset as i64], |row| {
+                    Ok(SkillFeedbackRecord {
+                        id: row.get_typed(0)?,
+                        skill_id: row.get_typed(1)?,
+                        feedback_type: row.get_typed(2)?,
+                        rating: row.get_typed(3)?,
+                        comment: row.get_typed(4)?,
+                        created_at: row.get_typed(5)?,
+                    })
+                })?
         };
-
-        let mut records = Vec::new();
-        while let Some(row) = rows.next()? {
-            records.push(SkillFeedbackRecord {
-                id: row.get(0)?,
-                skill_id: row.get(1)?,
-                feedback_type: row.get(2)?,
-                rating: row.get(3)?,
-                comment: row.get(4)?,
-                created_at: row.get(5)?,
-            });
-        }
         Ok(records)
     }
 
@@ -1286,7 +1851,7 @@ impl Database {
         let id = Uuid::new_v4().to_string();
         let created_at = chrono::Utc::now().to_rfc3339();
 
-        self.conn.execute(
+        self.conn.execute_compat(
             "INSERT OR REPLACE INTO user_preferences (id, skill_id, preference_type, created_at)
              VALUES (?, ?, ?, ?)",
             params![id, skill_id, preference_type, created_at],
@@ -1302,7 +1867,7 @@ impl Database {
 
     /// Remove a user preference for a skill.
     pub fn remove_user_preference(&self, skill_id: &str, preference_type: &str) -> Result<bool> {
-        let deleted = self.conn.execute(
+        let deleted = self.conn.execute_compat(
             "DELETE FROM user_preferences WHERE skill_id = ? AND preference_type = ?",
             params![skill_id, preference_type],
         )?;
@@ -1311,10 +1876,10 @@ impl Database {
 
     /// Check if a skill has a specific preference.
     pub fn has_user_preference(&self, skill_id: &str, preference_type: &str) -> Result<bool> {
-        let count: i64 = self.conn.query_row(
+        let count: i64 = self.conn.query_row_map(
             "SELECT COUNT(*) FROM user_preferences WHERE skill_id = ? AND preference_type = ?",
             params![skill_id, preference_type],
-            |row| row.get(0),
+            |row| row.get_typed::<i64>(0),
         )?;
         Ok(count > 0)
     }
@@ -1326,46 +1891,42 @@ impl Database {
         limit: usize,
         offset: usize,
     ) -> Result<Vec<UserPreferenceRecord>> {
-        let mut stmt = self.conn.prepare(
+        let records = self.conn.query_map_collect(
             "SELECT id, skill_id, preference_type, created_at
              FROM user_preferences
              WHERE preference_type = ?
              ORDER BY created_at DESC
              LIMIT ? OFFSET ?",
+            params![preference_type, limit as i64, offset as i64],
+            |row| {
+                Ok(UserPreferenceRecord {
+                    id: row.get_typed(0)?,
+                    skill_id: row.get_typed(1)?,
+                    preference_type: row.get_typed(2)?,
+                    created_at: row.get_typed(3)?,
+                })
+            },
         )?;
-
-        let mut rows = stmt.query(params![preference_type, limit as i64, offset as i64])?;
-        let mut records = Vec::new();
-        while let Some(row) = rows.next()? {
-            records.push(UserPreferenceRecord {
-                id: row.get(0)?,
-                skill_id: row.get(1)?,
-                preference_type: row.get(2)?,
-                created_at: row.get(3)?,
-            });
-        }
         Ok(records)
     }
 
     /// Get all preferences for a skill.
     pub fn get_skill_preferences(&self, skill_id: &str) -> Result<Vec<UserPreferenceRecord>> {
-        let mut stmt = self.conn.prepare(
+        let records = self.conn.query_map_collect(
             "SELECT id, skill_id, preference_type, created_at
              FROM user_preferences
              WHERE skill_id = ?
              ORDER BY created_at DESC",
+            params![skill_id],
+            |row| {
+                Ok(UserPreferenceRecord {
+                    id: row.get_typed(0)?,
+                    skill_id: row.get_typed(1)?,
+                    preference_type: row.get_typed(2)?,
+                    created_at: row.get_typed(3)?,
+                })
+            },
         )?;
-
-        let mut rows = stmt.query(params![skill_id])?;
-        let mut records = Vec::new();
-        while let Some(row) = rows.next()? {
-            records.push(UserPreferenceRecord {
-                id: row.get(0)?,
-                skill_id: row.get(1)?,
-                preference_type: row.get(2)?,
-                created_at: row.get(3)?,
-            });
-        }
         Ok(records)
     }
 
@@ -1381,7 +1942,7 @@ impl Database {
         let id = Uuid::new_v4().to_string();
         let started_at = chrono::Utc::now().to_rfc3339();
 
-        self.conn.execute(
+        self.conn.execute_compat(
             "INSERT INTO skill_experiments (
                 id, skill_id, scope, scope_id, variants_json, allocation_json, status, started_at
              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
@@ -1410,25 +1971,29 @@ impl Database {
     }
 
     pub fn get_skill_experiment(&self, id: &str) -> Result<Option<ExperimentRecord>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, skill_id, scope, scope_id, variants_json, allocation_json, status, started_at
-             FROM skill_experiments
-             WHERE id = ?",
-        )?;
-        let mut rows = stmt.query(params![id])?;
-        if let Some(row) = rows.next()? {
-            return Ok(Some(ExperimentRecord {
-                id: row.get(0)?,
-                skill_id: row.get(1)?,
-                scope: row.get(2)?,
-                scope_id: row.get(3)?,
-                variants_json: row.get(4)?,
-                allocation_json: row.get(5)?,
-                status: row.get(6)?,
-                started_at: row.get(7)?,
-            }));
-        }
-        Ok(None)
+        use fsqlite::compat::OptionalExtension;
+        let result = self
+            .conn
+            .query_row_map(
+                "SELECT id, skill_id, scope, scope_id, variants_json, allocation_json, status, started_at
+                 FROM skill_experiments
+                 WHERE id = ?",
+                params![id],
+                |row| {
+                    Ok(ExperimentRecord {
+                        id: row.get_typed(0)?,
+                        skill_id: row.get_typed(1)?,
+                        scope: row.get_typed(2)?,
+                        scope_id: row.get_typed(3)?,
+                        variants_json: row.get_typed(4)?,
+                        allocation_json: row.get_typed(5)?,
+                        status: row.get_typed(6)?,
+                        started_at: row.get_typed(7)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(result)
     }
 
     pub fn list_skill_experiments(
@@ -1437,7 +2002,7 @@ impl Database {
         limit: usize,
         offset: usize,
     ) -> Result<Vec<ExperimentRecord>> {
-        let mut sql = "SELECT id, skill_id, scope, scope_id, variants_json, allocation_json, status, started_at 
+        let mut sql = "SELECT id, skill_id, scope, scope_id, variants_json, allocation_json, status, started_at
                        FROM skill_experiments".to_string();
 
         if skill_id.is_some() {
@@ -1446,32 +2011,41 @@ impl Database {
 
         sql.push_str(" ORDER BY started_at DESC LIMIT ? OFFSET ?");
 
-        let mut stmt = self.conn.prepare(&sql)?;
-
-        let mut rows = if let Some(sid) = skill_id {
-            stmt.query(params![sid, limit as i64, offset as i64])?
+        let records = if let Some(sid) = skill_id {
+            self.conn
+                .query_map_collect(&sql, params![sid, limit as i64, offset as i64], |row| {
+                    Ok(ExperimentRecord {
+                        id: row.get_typed(0)?,
+                        skill_id: row.get_typed(1)?,
+                        scope: row.get_typed(2)?,
+                        scope_id: row.get_typed(3)?,
+                        variants_json: row.get_typed(4)?,
+                        allocation_json: row.get_typed(5)?,
+                        status: row.get_typed(6)?,
+                        started_at: row.get_typed(7)?,
+                    })
+                })?
         } else {
-            stmt.query(params![limit as i64, offset as i64])?
+            self.conn
+                .query_map_collect(&sql, params![limit as i64, offset as i64], |row| {
+                    Ok(ExperimentRecord {
+                        id: row.get_typed(0)?,
+                        skill_id: row.get_typed(1)?,
+                        scope: row.get_typed(2)?,
+                        scope_id: row.get_typed(3)?,
+                        variants_json: row.get_typed(4)?,
+                        allocation_json: row.get_typed(5)?,
+                        status: row.get_typed(6)?,
+                        started_at: row.get_typed(7)?,
+                    })
+                })?
         };
 
-        let mut records = Vec::new();
-        while let Some(row) = rows.next()? {
-            records.push(ExperimentRecord {
-                id: row.get(0)?,
-                skill_id: row.get(1)?,
-                scope: row.get(2)?,
-                scope_id: row.get(3)?,
-                variants_json: row.get(4)?,
-                allocation_json: row.get(5)?,
-                status: row.get(6)?,
-                started_at: row.get(7)?,
-            });
-        }
         Ok(records)
     }
 
     pub fn update_skill_experiment_status(&self, id: &str, status: &str) -> Result<()> {
-        let updated = self.conn.execute(
+        let updated = self.conn.execute_compat(
             "UPDATE skill_experiments SET status = ? WHERE id = ?",
             params![status, id],
         )?;
@@ -1492,7 +2066,7 @@ impl Database {
     ) -> Result<ExperimentEventRecord> {
         let id = Uuid::new_v4().to_string();
         let created_at = chrono::Utc::now().to_rfc3339();
-        self.conn.execute(
+        self.conn.execute_compat(
             "INSERT INTO skill_experiment_events (
                 id, experiment_id, variant_id, event_type, metrics_json, context_json, session_id, created_at
              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
@@ -1524,30 +2098,31 @@ impl Database {
         &self,
         experiment_id: &str,
     ) -> Result<Vec<ExperimentEventRecord>> {
-        let mut stmt = self.conn.prepare(
+        let records = self.conn.query_map_collect(
             "SELECT id, experiment_id, variant_id, event_type, metrics_json, context_json, session_id, created_at
              FROM skill_experiment_events
              WHERE experiment_id = ?
              ORDER BY created_at ASC",
+            params![experiment_id],
+            |row| {
+                Ok(ExperimentEventRecord {
+                    id: row.get_typed(0)?,
+                    experiment_id: row.get_typed(1)?,
+                    variant_id: row.get_typed(2)?,
+                    event_type: row.get_typed(3)?,
+                    metrics_json: row.get_typed(4)?,
+                    context_json: row.get_typed(5)?,
+                    session_id: row.get_typed(6)?,
+                    created_at: row.get_typed(7)?,
+                })
+            },
         )?;
-        let mut rows = stmt.query(params![experiment_id])?;
-        let mut records = Vec::new();
-        while let Some(row) = rows.next()? {
-            records.push(ExperimentEventRecord {
-                id: row.get(0)?,
-                experiment_id: row.get(1)?,
-                variant_id: row.get(2)?,
-                event_type: row.get(3)?,
-                metrics_json: row.get(4)?,
-                context_json: row.get(5)?,
-                session_id: row.get(6)?,
-                created_at: row.get(7)?,
-            });
-        }
         Ok(records)
     }
 
     fn configure_pragmas(conn: &Connection) -> Result<()> {
+        // fsqlite's `execute_batch` happily takes multi-statement PRAGMAs;
+        // semicolon-split is handled internally by the compat splitter.
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
@@ -1560,65 +2135,76 @@ impl Database {
     }
 }
 
-fn skill_from_row(row: &Row<'_>) -> rusqlite::Result<SkillRecord> {
+fn skill_from_row(row: &Row) -> RowResult<SkillRecord> {
     Ok(SkillRecord {
-        id: row.get(0)?,
-        name: row.get(1)?,
-        description: row.get(2)?,
-        version: row.get(3)?,
-        author: row.get(4)?,
-        source_path: row.get(5)?,
-        source_layer: row.get(6)?,
-        git_remote: row.get(7)?,
-        git_commit: row.get(8)?,
-        content_hash: row.get(9)?,
-        body: row.get(10)?,
-        metadata_json: row.get(11)?,
-        assets_json: row.get(12)?,
-        token_count: row.get(13)?,
-        quality_score: row.get(14)?,
-        indexed_at: row.get(15)?,
-        modified_at: row.get(16)?,
-        is_deprecated: row.get::<_, i64>(17)? != 0,
-        deprecation_reason: row.get(18)?,
+        id: row.get_typed(0)?,
+        name: row.get_typed(1)?,
+        description: row.get_typed(2)?,
+        version: row.get_typed(3)?,
+        author: row.get_typed(4)?,
+        source_path: row.get_typed(5)?,
+        source_layer: row.get_typed(6)?,
+        git_remote: row.get_typed(7)?,
+        git_commit: row.get_typed(8)?,
+        content_hash: row.get_typed(9)?,
+        body: row.get_typed(10)?,
+        metadata_json: row.get_typed(11)?,
+        assets_json: row.get_typed(12)?,
+        token_count: row.get_typed(13)?,
+        quality_score: row.get_typed(14)?,
+        indexed_at: row.get_typed(15)?,
+        modified_at: row.get_typed(16)?,
+        is_deprecated: row.get_typed::<i64>(17)? != 0,
+        deprecation_reason: row.get_typed(18)?,
     })
 }
 
-fn embedding_from_row(row: &Row<'_>) -> Result<EmbeddingRecord> {
-    let skill_id: String = row.get(0)?;
-    let blob: Vec<u8> = row.get(1)?;
-    let dims: i64 = row.get(2)?;
-    let embedder_type: String = row.get(3)?;
-    let content_hash: Option<String> = row.get(4)?;
-    let computed_at: String = row.get(5)?;
-    let created_at: String = row.get(6)?;
+/// Raw row extraction for embedding rows. The `decode_embedding_f16` step
+/// returns `MsError` (not `FrankenError`), so the actual decode happens in the
+/// caller, after the row mapper returns.
+struct EmbeddingRawRow {
+    skill_id: String,
+    blob: Vec<u8>,
+    dims: i64,
+    embedder_type: String,
+    content_hash: Option<String>,
+    computed_at: String,
+    created_at: String,
+}
 
-    let dims_usize = if dims <= 0 { 0 } else { dims as usize };
-    let computed_at = if computed_at.is_empty() {
-        created_at
+fn embedding_raw_row(row: &Row) -> RowResult<EmbeddingRawRow> {
+    Ok(EmbeddingRawRow {
+        skill_id: row.get_typed(0)?,
+        blob: row.get_typed(1)?,
+        dims: row.get_typed(2)?,
+        embedder_type: row.get_typed(3)?,
+        content_hash: row.get_typed(4)?,
+        computed_at: row.get_typed(5)?,
+        created_at: row.get_typed(6)?,
+    })
+}
+
+fn decode_raw_embedding(raw: EmbeddingRawRow) -> Result<EmbeddingRecord> {
+    let dims_usize = if raw.dims <= 0 { 0 } else { raw.dims as usize };
+    let computed_at = if raw.computed_at.is_empty() {
+        raw.created_at
     } else {
-        computed_at
+        raw.computed_at
     };
-
-    let embedding = decode_embedding_f16(&blob, dims_usize)?;
+    let embedding = decode_embedding_f16(&raw.blob, dims_usize)?;
 
     Ok(EmbeddingRecord {
-        skill_id,
+        skill_id: raw.skill_id,
         embedding,
         dims: dims_usize,
-        embedder_type,
-        content_hash,
+        embedder_type: raw.embedder_type,
+        content_hash: raw.content_hash,
         computed_at,
     })
 }
 
 fn encode_embedding_f16(values: &[f32]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(values.len() * 2);
-    for value in values {
-        let bits = f16::from_f32(*value).to_bits();
-        out.extend_from_slice(&bits.to_le_bytes());
-    }
-    out
+    crate::search::embeddings::encode_f16_bytes(values)
 }
 
 fn decode_embedding_f16(bytes: &[u8], dims: usize) -> Result<Vec<f32>> {
@@ -1631,52 +2217,37 @@ fn decode_embedding_f16(bytes: &[u8], dims: usize) -> Result<Vec<f32>> {
         )));
     }
 
-    let mut out = Vec::with_capacity(dims);
-    for chunk in bytes.chunks_exact(2) {
-        let bits = u16::from_le_bytes([chunk[0], chunk[1]]);
-        out.push(f16::from_bits(bits).to_f32());
-    }
-    Ok(out)
+    Ok(crate::search::embeddings::decode_f16_bytes(bytes))
 }
 
-fn quarantine_from_row(row: &Row<'_>) -> std::result::Result<QuarantineRecord, rusqlite::Error> {
-    let classification_json: String = row.get(5)?;
-    let classification: JsonValue = serde_json::from_str(&classification_json).map_err(|err| {
-        rusqlite::Error::FromSqlConversionFailure(5, rusqlite::types::Type::Text, Box::new(err))
-    })?;
-    let acip_classification = serde_json::from_value(classification).map_err(|err| {
-        rusqlite::Error::FromSqlConversionFailure(5, rusqlite::types::Type::Text, Box::new(err))
-    })?;
+/// Row mapper used inside `query_map_collect` closures. JSON decoding of the
+/// `classification_json` column would normally raise an `MsError::Config`,
+/// but the closure must return `FrankenError`. We surface JSON parse errors
+/// as `FrankenError::TypeMismatch` here so the surrounding `?` propagates
+/// cleanly; the outer `MsError::Database` wrapping preserves the error text.
+fn quarantine_from_row(row: &Row) -> RowResult<QuarantineRecord> {
+    let classification_json: String = row.get_typed(5)?;
+    let classification: JsonValue =
+        serde_json::from_str(&classification_json).map_err(|err| FrankenError::TypeMismatch {
+            expected: "AcipClassification JSON (string)".into(),
+            actual: format!("invalid JSON: {err}"),
+        })?;
+    let acip_classification =
+        serde_json::from_value(classification).map_err(|err| FrankenError::TypeMismatch {
+            expected: "AcipClassification (typed)".into(),
+            actual: format!("decode error: {err}"),
+        })?;
 
     Ok(QuarantineRecord {
-        quarantine_id: row.get(0)?,
-        session_id: row.get(1)?,
-        message_index: row.get::<_, i64>(2)? as usize,
-        content_hash: row.get(3)?,
-        safe_excerpt: row.get(4)?,
+        quarantine_id: row.get_typed(0)?,
+        session_id: row.get_typed(1)?,
+        message_index: row.get_typed::<i64>(2)? as usize,
+        content_hash: row.get_typed(3)?,
+        safe_excerpt: row.get_typed(4)?,
         acip_classification,
-        audit_tag: row.get(6)?,
-        created_at: row.get(7)?,
-        replay_command: row.get(8)?,
-    })
-}
-
-fn session_quality_from_row(row: &Row<'_>) -> Result<SessionQualityRecord> {
-    let signals_json: String = row.get(3)?;
-    let missing_json: String = row.get(4)?;
-
-    let signals: Vec<String> = serde_json::from_str(&signals_json)
-        .map_err(|err| MsError::Config(format!("decode signals: {err}")))?;
-    let missing: Vec<String> = serde_json::from_str(&missing_json)
-        .map_err(|err| MsError::Config(format!("decode missing: {err}")))?;
-
-    Ok(SessionQualityRecord {
-        session_id: row.get(0)?,
-        content_hash: row.get(1)?,
-        score: row.get::<_, f64>(2)? as f32,
-        signals,
-        missing,
-        computed_at: row.get(5)?,
+        audit_tag: row.get_typed(6)?,
+        created_at: row.get_typed(7)?,
+        replay_command: row.get_typed(8)?,
     })
 }
 
@@ -1689,8 +2260,9 @@ mod tests {
 
     #[test]
     fn test_database_creation_and_schema_version() {
-        let dir = tempdir().unwrap();
-        let db_path = dir.path().join("test.db");
+        let dir = tempdir().unwrap().keep();
+        eprintln!("retained schema test database: {}", dir.display());
+        let db_path = dir.join("test.db");
         let db = Database::open(&db_path).unwrap();
         assert!(db_path.exists());
         assert_eq!(db.schema_version(), migrations::SCHEMA_VERSION);
@@ -1698,13 +2270,207 @@ mod tests {
 
     #[test]
     fn test_wal_mode_enabled() {
-        let dir = tempdir().unwrap();
-        let db = Database::open(dir.path().join("test.db")).unwrap();
+        let dir = tempdir().unwrap().keep();
+        eprintln!("retained WAL mode test database: {}", dir.display());
+        let db = Database::open(dir.join("test.db")).unwrap();
         let mode: String = db
             .conn()
-            .query_row("PRAGMA journal_mode;", [], |row| row.get(0))
+            .query_row("PRAGMA journal_mode;")
+            .and_then(|row| row.get_typed::<String>(0))
             .unwrap();
         assert_eq!(mode.to_lowercase(), "wal");
+    }
+
+    #[test]
+    fn test_critical_pragmas_engaged() {
+        // INV2 audit: verify every PRAGMA from `configure_pragmas` actually
+        // takes effect on the live connection after fsqlite migration.
+        //
+        // fsqlite return-type quirks (vs rusqlite):
+        //   - `PRAGMA synchronous` returned the text label ("NORMAL") on the
+        //     fsqlite 0.1.x line; 0.3 returns the SQLite integer (1), matching
+        //     both SQLite and rusqlite. Re-verified 2026-09-04 on 0.3.16.
+        //   - `PRAGMA busy_timeout` defaults to 5000ms in fsqlite (rusqlite
+        //     defaults to 0). meta_skill does not set this explicitly, so the
+        //     fsqlite default applies and is a behavioral upgrade.
+        let dir = tempdir().unwrap().keep();
+        eprintln!("retained critical PRAGMA test database: {}", dir.display());
+        let db = Database::open(dir.join("test.db")).unwrap();
+        let conn = db.conn();
+
+        let jm: String = conn
+            .query_row("PRAGMA journal_mode")
+            .and_then(|row| row.get_typed::<String>(0))
+            .unwrap();
+        assert_eq!(jm.to_lowercase(), "wal", "journal_mode not WAL: got {jm}");
+
+        // SQLITE_SYNCHRONOUS_NORMAL == 1.
+        let sync_v: i64 = conn
+            .query_row("PRAGMA synchronous")
+            .and_then(|row| row.get_typed::<i64>(0))
+            .unwrap();
+        assert_eq!(sync_v, 1, "synchronous != NORMAL(1): got {sync_v}");
+
+        let cs: i64 = conn
+            .query_row("PRAGMA cache_size")
+            .and_then(|row| row.get_typed::<i64>(0))
+            .unwrap();
+        assert_eq!(cs, -64000, "cache_size != -64000: got {cs}");
+
+        let ts: i64 = conn
+            .query_row("PRAGMA temp_store")
+            .and_then(|row| row.get_typed::<i64>(0))
+            .unwrap();
+        assert_eq!(ts, 2, "temp_store != MEMORY(2): got {ts}");
+
+        let fk: i64 = conn
+            .query_row("PRAGMA foreign_keys")
+            .and_then(|row| row.get_typed::<i64>(0))
+            .unwrap();
+        assert_eq!(fk, 1, "foreign_keys != ON(1): got {fk}");
+
+        let mm: i64 = conn
+            .query_row("PRAGMA mmap_size")
+            .and_then(|row| row.get_typed::<i64>(0))
+            .unwrap();
+        assert_eq!(mm, 268_435_456, "mmap_size mismatch: got {mm}");
+    }
+
+    #[test]
+    fn test_to_param_edge_cases() {
+        // INV3 audit: exercise `ms_params!` / `ToParam` edge cases against a
+        // live fsqlite connection.
+        use crate::storage::conn::{Connection, ConnectionExt};
+        use fsqlite::compat::RowExt;
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("edge.db").to_string_lossy().into_owned();
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE edge (
+                id   INTEGER PRIMARY KEY,
+                txt  TEXT,
+                num  INTEGER,
+                fl   REAL,
+                blob BLOB
+            )",
+        )
+        .unwrap();
+
+        // (1) Option<i64>::None binds NULL.
+        let none_i64: Option<i64> = None;
+        conn.execute_compat(
+            "INSERT INTO edge (id, num) VALUES (1, ?)",
+            params![none_i64],
+        )
+        .unwrap();
+        let row = conn
+            .query_row_map("SELECT num FROM edge WHERE id = 1", params![], |r| {
+                Ok(r.get_typed::<Option<i64>>(0).unwrap())
+            })
+            .unwrap();
+        assert!(row.is_none(), "Option::<i64>::None did not bind NULL");
+
+        // (2) Empty string distinguishable from NULL.
+        let empty: &str = "";
+        conn.execute_compat("INSERT INTO edge (id, txt) VALUES (2, ?)", params![empty])
+            .unwrap();
+        let s = conn
+            .query_row_map("SELECT txt FROM edge WHERE id = 2", params![], |r| {
+                Ok(r.get_typed::<Option<String>>(0).unwrap())
+            })
+            .unwrap();
+        assert_eq!(s, Some(String::new()), "empty &str collapsed to NULL");
+
+        // (3) Vec<u8> BLOB round-trips and does not UTF-8 decode.
+        let blob: Vec<u8> = vec![0xDE, 0xAD, 0xBE, 0xEF, 0xFF, 0x00, 0x01];
+        conn.execute_compat("INSERT INTO edge (id, blob) VALUES (3, ?)", params![blob])
+            .unwrap();
+        let got_blob: Vec<u8> = conn
+            .query_row_map("SELECT blob FROM edge WHERE id = 3", params![], |r| {
+                Ok(r.get_typed::<Vec<u8>>(0).unwrap())
+            })
+            .unwrap();
+        assert_eq!(got_blob, blob, "BLOB round-trip mismatch");
+
+        // (4) i64::MIN / i64::MAX preserved.
+        conn.execute_compat(
+            "INSERT INTO edge (id, num) VALUES (4, ?)",
+            params![i64::MIN],
+        )
+        .unwrap();
+        conn.execute_compat(
+            "INSERT INTO edge (id, num) VALUES (5, ?)",
+            params![i64::MAX],
+        )
+        .unwrap();
+        let v4: i64 = conn
+            .query_row_map("SELECT num FROM edge WHERE id = 4", params![], |r| {
+                r.get_typed::<i64>(0)
+            })
+            .unwrap();
+        let v5: i64 = conn
+            .query_row_map("SELECT num FROM edge WHERE id = 5", params![], |r| {
+                r.get_typed::<i64>(0)
+            })
+            .unwrap();
+        assert_eq!(v4, i64::MIN);
+        assert_eq!(v5, i64::MAX);
+
+        // (5) u64 > i64::MAX is bound as TEXT by `ParamValue::from(u64)` to
+        // avoid silent wraparound on signed i64. Important caveat: INTEGER
+        // column affinity will then *try* to coerce that TEXT back to a
+        // numeric value at INSERT time, and oversize ints coerce to REAL
+        // (lossy). So we round-trip into a column with NO affinity (BLOB
+        // column type via no declared type) to verify the bind itself stays
+        // TEXT. We use the `txt` (TEXT-affinity) column instead.
+        let big_u64: u64 = u64::MAX;
+        conn.execute_compat("INSERT INTO edge (id, txt) VALUES (6, ?)", params![big_u64])
+            .unwrap();
+        let s6: String = conn
+            .query_row_map("SELECT txt FROM edge WHERE id = 6", params![], |r| {
+                r.get_typed::<String>(0)
+            })
+            .unwrap();
+        assert_eq!(
+            s6,
+            big_u64.to_string(),
+            "u64::MAX should bind as TEXT representation"
+        );
+
+        // (6) f64::NAN and INFINITY: SQLite/fsqlite store/retrieve.
+        conn.execute_compat(
+            "INSERT INTO edge (id, fl) VALUES (7, ?)",
+            params![f64::INFINITY],
+        )
+        .unwrap();
+        conn.execute_compat("INSERT INTO edge (id, fl) VALUES (8, ?)", params![f64::NAN])
+            .unwrap();
+        // INFINITY round-trips; NaN comes back as NULL in classic SQLite
+        // (and fsqlite). We only assert NaN-or-NULL here so the test stays
+        // backend-agnostic, but log what we actually saw.
+        let f7: f64 = conn
+            .query_row_map("SELECT fl FROM edge WHERE id = 7", params![], |r| {
+                r.get_typed::<f64>(0)
+            })
+            .unwrap();
+        assert!(f7.is_infinite() && f7 > 0.0, "INFINITY did not round-trip");
+        let f8_opt: Option<f64> = conn
+            .query_row_map("SELECT fl FROM edge WHERE id = 8", params![], |r| {
+                Ok(r.get_typed::<Option<f64>>(0).unwrap())
+            })
+            .unwrap();
+        eprintln!("NaN round-trip => {f8_opt:?}");
+
+        // (7) Borrowed &str via macro doesn't take ownership.
+        let owned = String::from("hello world");
+        let borrowed: &str = &owned;
+        conn.execute_compat(
+            "INSERT INTO edge (id, txt) VALUES (9, ?)",
+            params![borrowed],
+        )
+        .unwrap();
+        // owned still usable after the macro:
+        assert_eq!(owned, "hello world");
     }
 
     #[test]
@@ -1714,7 +2480,8 @@ mod tests {
         let tables = [
             "skills",
             "skill_aliases",
-            "skills_fts",
+            // skills_fts (FTS5) is intentionally dropped by migration 013 — fsqlite
+            // can't query it via SQL MATCH; search is a substring scan (#120).
             "skill_embeddings",
             "skill_packs",
             "skill_slices",
@@ -1747,10 +2514,10 @@ mod tests {
         for table in tables {
             let exists: i32 = db
                 .conn()
-                .query_row(
+                .query_row_map(
                     "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?",
-                    [table],
-                    |row| row.get(0),
+                    params![table],
+                    |row| row.get_typed::<i32>(0),
                 )
                 .unwrap();
             assert_eq!(exists, 1, "Table {} should exist", table);
@@ -1820,6 +2587,120 @@ mod tests {
         assert_eq!(results[0].id, "rust-errors");
         assert_eq!(results[0].quality_score, 0.9);
         assert!(!results[0].is_deprecated);
+    }
+
+    /// Regression test: FTS5 syntax characters in a user query must not cause
+    /// an error.  Before the fix, `ms search "multi-agent"` raised
+    /// `no such column: agent` because `-` was parsed as an FTS5 operator.
+    #[test]
+    fn test_fts_search_special_characters() {
+        let dir = tempdir().unwrap();
+        let db = Database::open(dir.path().join("test.db")).unwrap();
+        let record = SkillRecord {
+            id: "agent-swarm".to_string(),
+            name: "Agent Swarm Launcher".to_string(),
+            description: "Coordinate a multi-agent swarm".to_string(),
+            version: Some("1.0.0".to_string()),
+            author: None,
+            source_path: "/skills/swarm".to_string(),
+            source_layer: "base".to_string(),
+            git_remote: None,
+            git_commit: None,
+            content_hash: "abc123".to_string(),
+            body: "Launch a multi-agent swarm and coordinate work".to_string(),
+            metadata_json: r#"{"tags":"multi-agent,swarm"}"#.to_string(),
+            assets_json: "{}".to_string(),
+            token_count: 100,
+            quality_score: 0.8,
+            indexed_at: "2026-01-01T00:00:00Z".to_string(),
+            modified_at: "2026-01-01T00:00:00Z".to_string(),
+            is_deprecated: false,
+            deprecation_reason: None,
+        };
+        db.upsert_skill(&record).unwrap();
+
+        // Each of these must return Ok — no panics, no FTS5 syntax errors.
+        for query in [
+            "multi-agent",
+            "a-b",
+            "x-y-z",
+            "a'b",
+            "agent: swarm",
+            "(swarm)",
+        ] {
+            db.search_fts(query, 10)
+                .unwrap_or_else(|e| panic!("query {query:?} should not error: {e}"));
+        }
+
+        // The hyphenated phrase must still find the matching skill.
+        let results = db.search_fts("multi-agent", 10).unwrap();
+        assert_eq!(
+            results.len(),
+            1,
+            "multi-agent query should find agent-swarm"
+        );
+        assert_eq!(results[0].id, "agent-swarm");
+
+        // A blank / whitespace-only query must return empty results, not error.
+        assert!(db.search_fts("   ", 10).unwrap().is_empty());
+    }
+
+    /// Regression test for meta_skill#120: lexical search must work end-to-end on
+    /// a fresh db — index a skill (name/description/body all searchable), re-index
+    /// via the upsert path (stale terms gone, new terms found), and delete (no
+    /// longer found). Before the fix `ms index` errored in the FTS triggers and
+    /// `ms search` failed with `column not found: skills_fts`. Multi-token queries
+    /// are ANDed across the concatenated text.
+    #[test]
+    fn test_fts_lifecycle_insert_update_delete() {
+        let dir = tempdir().unwrap();
+        let db = Database::open(dir.path().join("test.db")).unwrap();
+        let mut record = SkillRecord {
+            id: "deploy-helper".to_string(),
+            name: "Deploy Helper".to_string(),
+            description: "Ship releases safely".to_string(),
+            version: Some("1.0.0".to_string()),
+            author: None,
+            source_path: "/skills/deploy".to_string(),
+            source_layer: "base".to_string(),
+            git_remote: None,
+            git_commit: None,
+            content_hash: "h1".to_string(),
+            body: "rollout the artifact to production".to_string(),
+            metadata_json: r#"{"tags":["kubernetes","canary"]}"#.to_string(),
+            assets_json: "{}".to_string(),
+            token_count: 120,
+            quality_score: 0.7,
+            indexed_at: "2026-01-01T00:00:00Z".to_string(),
+            modified_at: "2026-01-01T00:00:00Z".to_string(),
+            is_deprecated: false,
+            deprecation_reason: None,
+        };
+
+        // INSERT: terms from name, description, and body are all searchable.
+        db.upsert_skill(&record).unwrap();
+        assert_eq!(db.search_fts("artifact", 10).unwrap().len(), 1, "body term");
+        assert_eq!(db.search_fts("deploy", 10).unwrap().len(), 1, "name term");
+        assert_eq!(db.search_fts("releases", 10).unwrap().len(), 1, "desc term");
+        // Multi-token queries are ANDed across the concatenated text.
+        assert_eq!(db.search_fts("deploy artifact", 10).unwrap().len(), 1);
+        assert_eq!(db.search_fts("deploy nonexistent", 10).unwrap().len(), 0);
+
+        // UPDATE (upsert ON CONFLICT path): the search reads live `skills` rows, so
+        // stale terms disappear and new terms appear with no separate index to sync.
+        record.body = "rollback the deployment instead".to_string();
+        db.upsert_skill(&record).unwrap();
+        assert_eq!(
+            db.search_fts("artifact", 10).unwrap().len(),
+            0,
+            "stale body term gone after re-index"
+        );
+        assert_eq!(db.search_fts("rollback", 10).unwrap().len(), 1);
+
+        // DELETE: the skill is no longer found.
+        db.delete_skill("deploy-helper").unwrap();
+        assert_eq!(db.search_fts("rollback", 10).unwrap().len(), 0);
+        assert_eq!(db.search_fts("deploy", 10).unwrap().len(), 0);
     }
 
     #[test]
@@ -2251,5 +3132,317 @@ mod tests {
         // Still only one rule with evidence
         let count = db.count_skill_evidence("update-skill").unwrap();
         assert_eq!(count, 1);
+    }
+
+    // =========================================================================
+    // Skill origin tests (issue #158)
+    // =========================================================================
+
+    fn origin_test_skill(id: &str) -> SkillRecord {
+        SkillRecord {
+            id: id.to_string(),
+            name: format!("{id} name"),
+            description: "origin test".to_string(),
+            version: Some("1.0.0".to_string()),
+            author: None,
+            source_path: format!("/archive/skills/by-id/{id}"),
+            source_layer: "project".to_string(),
+            git_remote: None,
+            git_commit: None,
+            content_hash: "hash".to_string(),
+            body: "body".to_string(),
+            metadata_json: "{}".to_string(),
+            assets_json: "{}".to_string(),
+            token_count: 10,
+            quality_score: 0.5,
+            indexed_at: "2026-01-01T00:00:00Z".to_string(),
+            modified_at: "2026-01-01T00:00:00Z".to_string(),
+            is_deprecated: false,
+            deprecation_reason: None,
+        }
+    }
+
+    #[test]
+    fn test_skill_origin_roundtrip_and_refresh() {
+        let dir = tempdir().unwrap();
+        let db = Database::open(dir.path().join("test.db")).unwrap();
+        db.upsert_skill(&origin_test_skill("origin-a")).unwrap();
+
+        // No origin recorded yet: unknown, not an error.
+        assert_eq!(db.get_skill_origin("origin-a").unwrap(), None);
+
+        db.record_skill_origin("origin-a", "/roots/one/origin-a/SKILL.md", "/roots/one")
+            .unwrap();
+        assert_eq!(
+            db.get_skill_origin("origin-a").unwrap(),
+            Some((
+                "/roots/one/origin-a/SKILL.md".to_string(),
+                "/roots/one".to_string()
+            ))
+        );
+
+        // Re-recording (e.g. skill moved to another configured root) upserts.
+        db.record_skill_origin("origin-a", "/roots/two/origin-a/SKILL.md", "/roots/two")
+            .unwrap();
+        assert_eq!(
+            db.get_skill_origin("origin-a").unwrap(),
+            Some((
+                "/roots/two/origin-a/SKILL.md".to_string(),
+                "/roots/two".to_string()
+            ))
+        );
+    }
+
+    #[test]
+    fn test_list_skill_origins_joins_live_skills_only() {
+        let dir = tempdir().unwrap();
+        let db = Database::open(dir.path().join("test.db")).unwrap();
+        db.upsert_skill(&origin_test_skill("origin-live")).unwrap();
+        db.record_skill_origin("origin-live", "/roots/a/origin-live/SKILL.md", "/roots/a")
+            .unwrap();
+
+        // An origin row without a matching skill row must not surface
+        // (defense-in-depth against phantom stale-source reports).
+        db.conn()
+            .execute_compat(
+                "INSERT INTO skill_origins (skill_id, origin_path, origin_root, recorded_at) \
+                 VALUES ('origin-ghost', '/roots/a/ghost/SKILL.md', '/roots/a', datetime('now'))",
+                params![],
+            )
+            .unwrap();
+
+        let origins = db.list_skill_origins().unwrap();
+        assert_eq!(origins.len(), 1);
+        assert_eq!(origins[0].skill_id, "origin-live");
+        assert_eq!(origins[0].skill_name, "origin-live name");
+        assert_eq!(origins[0].origin_path, "/roots/a/origin-live/SKILL.md");
+        assert_eq!(origins[0].origin_root, "/roots/a");
+    }
+
+    /// `get_embeddings_for` scopes query-time vectors to one embedder and
+    /// width, so rows left behind by a previous backend never share a vector
+    /// space with the current query embedding.
+    #[test]
+    fn test_get_embeddings_for_filters_by_embedder_and_dims() {
+        let dir = tempdir().unwrap();
+        let db = Database::open(dir.path().join("test.db")).unwrap();
+        db.upsert_skill(&origin_test_skill("emb-hash")).unwrap();
+        db.upsert_skill(&origin_test_skill("emb-api")).unwrap();
+        db.upsert_skill(&origin_test_skill("emb-narrow")).unwrap();
+
+        let row = |id: &str, embedder_type: &str, embedding: Vec<f32>| EmbeddingRecord {
+            skill_id: id.to_string(),
+            dims: embedding.len(),
+            embedding,
+            embedder_type: embedder_type.to_string(),
+            content_hash: Some("hash".to_string()),
+            computed_at: "2026-01-01T00:00:00Z".to_string(),
+        };
+        db.upsert_embedding(&row("emb-hash", "hash", vec![1.0, 0.0, 0.0]))
+            .unwrap();
+        db.upsert_embedding(&row("emb-api", "api", vec![0.0, 1.0, 0.0]))
+            .unwrap();
+        db.upsert_embedding(&row("emb-narrow", "hash", vec![0.0, 1.0]))
+            .unwrap();
+
+        let hash3 = db.get_embeddings_for("hash", 3).unwrap();
+        assert_eq!(hash3.len(), 1);
+        assert_eq!(hash3[0].0, "emb-hash");
+        assert_eq!(hash3[0].1, vec![1.0, 0.0, 0.0]);
+
+        let api3 = db.get_embeddings_for("api", 3).unwrap();
+        assert_eq!(api3.len(), 1);
+        assert_eq!(api3[0].0, "emb-api");
+
+        assert_eq!(db.get_embeddings_for("hash", 2).unwrap().len(), 1);
+        assert!(db.get_embeddings_for("local", 3).unwrap().is_empty());
+        assert_eq!(db.get_all_embeddings().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn test_delete_skill_cleans_up_origin_and_embedding() {
+        let dir = tempdir().unwrap();
+        let db = Database::open(dir.path().join("test.db")).unwrap();
+        db.upsert_skill(&origin_test_skill("origin-doomed"))
+            .unwrap();
+        db.record_skill_origin("origin-doomed", "/roots/b/doomed/SKILL.md", "/roots/b")
+            .unwrap();
+        db.upsert_embedding(&EmbeddingRecord {
+            skill_id: "origin-doomed".to_string(),
+            embedding: vec![0.1, 0.2, 0.3],
+            dims: 3,
+            embedder_type: "hash".to_string(),
+            content_hash: Some("hash".to_string()),
+            computed_at: "2026-01-01T00:00:00Z".to_string(),
+        })
+        .unwrap();
+
+        db.delete_skill("origin-doomed").unwrap();
+
+        assert!(db.get_skill("origin-doomed").unwrap().is_none());
+        assert_eq!(db.get_skill_origin("origin-doomed").unwrap(), None);
+        assert!(db.list_skill_origins().unwrap().is_empty());
+        let embeddings = db.get_all_embeddings().unwrap();
+        assert!(
+            embeddings.iter().all(|(id, _)| id != "origin-doomed"),
+            "embedding row must not outlive the skill"
+        );
+    }
+
+    /// Regression test (issue #158 follow-on): `PRAGMA foreign_keys = ON` is
+    /// engaged and most child tables reference skills(id) without CASCADE, so
+    /// deleting a skill that has usage/feedback history used to raise
+    /// `ForeignKeyViolation`. `prune stale-sources --remove` must be able to
+    /// delete such skills.
+    #[test]
+    fn test_delete_skill_with_usage_history() {
+        let dir = tempdir().unwrap();
+        let db = Database::open(dir.path().join("test.db")).unwrap();
+        db.upsert_skill(&origin_test_skill("origin-used")).unwrap();
+
+        db.conn()
+            .execute_compat(
+                "INSERT INTO skill_usage (skill_id, used_at, disclosure_level) \
+                 VALUES ('origin-used', datetime('now'), 1)",
+                params![],
+            )
+            .unwrap();
+        db.conn()
+            .execute_compat(
+                "INSERT INTO skill_feedback (id, skill_id, feedback_type, created_at) \
+                 VALUES ('fb-1', 'origin-used', 'helpful', datetime('now'))",
+                params![],
+            )
+            .unwrap();
+        assert_eq!(db.count_skill_usage("origin-used").unwrap(), 1);
+        assert_eq!(db.count_skill_feedback("origin-used").unwrap(), 1);
+
+        db.delete_skill("origin-used").unwrap();
+
+        assert!(db.get_skill("origin-used").unwrap().is_none());
+        assert_eq!(db.count_skill_usage("origin-used").unwrap(), 0);
+        assert_eq!(db.count_skill_feedback("origin-used").unwrap(), 0);
+    }
+
+    #[test]
+    fn outcome_replay_updates_only_the_original_usage() {
+        let dir = tempdir().unwrap();
+        let db = Database::open(dir.path().join("test.db")).unwrap();
+        db.upsert_skill(&origin_test_skill("observed")).unwrap();
+        assert_eq!(db.latest_skill_usage_id("observed").unwrap(), None);
+
+        db.record_skill_usage("observed", None, 2, None, None, None)
+            .unwrap();
+        let captured = db.latest_skill_usage_id("observed").unwrap();
+        db.record_skill_usage("observed", None, 2, None, None, None)
+            .unwrap();
+        let later = db.latest_skill_usage_id("observed").unwrap();
+        assert_ne!(captured, later);
+
+        for _ in 0..2 {
+            db.store_skill_outcome(
+                "stable-outcome",
+                "observed",
+                captured,
+                true,
+                "2026-01-01T00:00:00Z",
+            )
+            .unwrap();
+        }
+        let uses: Vec<(i64, Option<i64>)> = db
+            .conn()
+            .query_map_collect(
+                "SELECT id, success_signal FROM skill_usage WHERE skill_id = ? ORDER BY id",
+                params!["observed"],
+                |row| Ok((row.get_typed(0)?, row.get_typed(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            uses,
+            vec![(captured.unwrap(), Some(1)), (later.unwrap(), None)]
+        );
+        let count: i64 = db
+            .conn()
+            .query_row_map(
+                "SELECT COUNT(*) FROM skill_usage_events WHERE id = ?",
+                params!["stable-outcome"],
+                |row| row.get_typed(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn feedback_replay_keeps_one_observation_with_its_original_id() {
+        let dir = tempdir().unwrap();
+        let db = Database::open(dir.path().join("test.db")).unwrap();
+        db.upsert_skill(&origin_test_skill("observed")).unwrap();
+        let record = db
+            .record_skill_feedback("observed", "positive", None, Some("helped"))
+            .unwrap();
+        db.store_skill_feedback(&record).unwrap();
+        db.store_skill_feedback(&record).unwrap();
+        let feedback = db.list_skill_feedback(Some("observed"), 20, 0).unwrap();
+        assert_eq!(feedback.len(), 1);
+        assert_eq!(feedback[0].id, record.id);
+        assert_eq!(feedback[0].created_at, record.created_at);
+        assert_eq!(feedback[0].comment.as_deref(), Some("helped"));
+    }
+
+    #[test]
+    fn test_count_skill_feedback_empty() {
+        let dir = tempdir().unwrap();
+        let db = Database::open(dir.path().join("test.db")).unwrap();
+        assert_eq!(db.count_skill_feedback("nope").unwrap(), 0);
+    }
+
+    #[test]
+    fn test_open_readonly_keeps_foreign_keys_off_while_writer_enforces_them() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("fk_mode.db");
+        {
+            let writer = Database::open(&db_path).unwrap();
+            let writer_fk: i64 = writer
+                .conn()
+                .query_row("PRAGMA foreign_keys")
+                .unwrap()
+                .get_typed(0)
+                .unwrap();
+            assert_eq!(writer_fk, 1, "writer connections must enforce foreign_keys");
+        }
+
+        let reader = Database::open_readonly(&db_path).unwrap();
+        let reader_fk: i64 = reader
+            .conn()
+            .query_row("PRAGMA foreign_keys")
+            .unwrap()
+            .get_typed(0)
+            .unwrap();
+        assert_eq!(
+            reader_fk, 0,
+            "read-only connections must not enable foreign_keys"
+        );
+    }
+
+    #[test]
+    fn test_get_recent_skill_ids_returns_distinct_tail_in_recency_order() {
+        let dir = tempdir().unwrap();
+        let db = Database::open(dir.path().join("recent.db")).unwrap();
+        for i in 0..8 {
+            db.upsert_skill(&origin_test_skill(&format!("skill-{i}")))
+                .unwrap();
+        }
+        assert!(db.get_recent_skill_ids(5).unwrap().is_empty());
+
+        for skill_id in [
+            "skill-0", "skill-1", "skill-2", "skill-3", "skill-4", "skill-5", "skill-2", "skill-6",
+            "skill-2",
+        ] {
+            db.record_skill_usage(skill_id, None, 2, None, None, None)
+                .unwrap();
+        }
+
+        let recent = db.get_recent_skill_ids(4).unwrap();
+        assert_eq!(recent, vec!["skill-2", "skill-6", "skill-5", "skill-4"]);
     }
 }

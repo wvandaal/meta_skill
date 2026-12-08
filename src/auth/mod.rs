@@ -140,8 +140,9 @@ impl JfpAuthClient {
             Ok(Some(creds)) => {
                 let storage_method = token_storage::current_storage_method();
                 let time_remaining = creds.time_remaining();
+                let authenticated = !creds.is_expired();
                 Ok(AuthStatus {
-                    authenticated: true,
+                    authenticated,
                     email: Some(creds.email),
                     tier: Some(creds.tier),
                     expires_in: Some(time_remaining),
@@ -187,6 +188,17 @@ impl JfpAuthClient {
         token_storage::save_credentials(&creds)?;
         tracing::info!(email = %creds.email, tier = %creds.tier, "Authentication successful");
         Ok(())
+    }
+
+    /// Run the full interactive device-code authentication flow and store credentials.
+    pub fn login_interactive(
+        &self,
+        display_callback: impl Fn(&device_code::DeviceCodeResponse),
+    ) -> Result<JfpCredentials> {
+        let creds =
+            device_code::run_device_code_flow(&self.http_client, &self.config, display_callback)?;
+        self.complete_login(creds.clone())?;
+        Ok(creds)
     }
 
     /// Refresh the access token using the refresh token.

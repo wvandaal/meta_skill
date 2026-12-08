@@ -154,6 +154,7 @@ pub struct RichOutput {
     width: usize,
     color_system: Option<ColorSystem>,
     use_unicode: bool,
+    supports_hyperlinks: bool,
 }
 
 // RichOutput is Send + Sync because all its fields are:
@@ -202,15 +203,15 @@ impl RichOutput {
         force_plain: bool,
         force_rich: bool,
     ) -> Self {
-        // CLI --plain or --color=never takes immediate precedence
-        if force_plain {
+        // CLI --plain or --color=never or config.output.plain takes immediate precedence
+        if force_plain || config.output.plain {
             trace!("RichOutput: force_plain flag set, using plain mode");
             return Self::plain();
         }
 
         // Build environment with potential force_rich override
         let mut env = OutputEnvironment::from_env();
-        if force_rich {
+        if force_rich || config.output.force_rich {
             trace!("RichOutput: force_rich flag set, overriding environment");
             env.force_rich = true;
         }
@@ -231,6 +232,22 @@ impl RichOutput {
         Self::from_detection_inner(decision, format, config)
     }
 
+    /// Create a `RichOutput` for JSON output mode.
+    ///
+    /// Use this for structured JSON consumers (e.g., agent mode tests).
+    #[cfg(test)]
+    #[must_use]
+    pub fn json_mode() -> Self {
+        Self {
+            mode: OutputMode::Json,
+            theme: Theme::default().with_ascii_fallback(),
+            width: 80,
+            color_system: None,
+            use_unicode: false,
+            supports_hyperlinks: false,
+        }
+    }
+
     /// Create a `RichOutput` that always uses plain mode.
     ///
     /// Use this for MCP servers, tests, or any context where styled output
@@ -245,6 +262,7 @@ impl RichOutput {
             width: 80,
             color_system: None,
             use_unicode: false,
+            supports_hyperlinks: false,
         }
     }
 
@@ -276,6 +294,7 @@ impl RichOutput {
             width: terminal_width(),
             color_system: caps.color_system,
             use_unicode: caps.supports_unicode && decision.use_rich,
+            supports_hyperlinks: caps.supports_hyperlinks && decision.use_rich,
         }
     }
 
@@ -297,7 +316,10 @@ impl RichOutput {
             }
         };
 
-        let caps = detect_terminal_capabilities();
+        let mut caps = detect_terminal_capabilities();
+        if config.output.no_unicode {
+            caps.supports_unicode = false;
+        }
         let theme = if mode == OutputMode::Rich {
             Theme::from_config(config)
                 .unwrap_or_else(|_| Theme::auto_detect())
@@ -311,7 +333,10 @@ impl RichOutput {
             theme,
             width: terminal_width(),
             color_system: caps.color_system,
-            use_unicode: caps.supports_unicode && mode == OutputMode::Rich,
+            use_unicode: caps.supports_unicode
+                && !config.output.no_unicode
+                && mode == OutputMode::Rich,
+            supports_hyperlinks: caps.supports_hyperlinks && mode == OutputMode::Rich,
         }
     }
 
@@ -365,6 +390,15 @@ impl RichOutput {
     #[must_use]
     pub const fn use_unicode(&self) -> bool {
         self.use_unicode
+    }
+
+    /// Check if the terminal supports OSC 8 clickable hyperlinks.
+    ///
+    /// Returns `false` in plain or JSON mode, even if the terminal supports
+    /// hyperlinks. Only returns `true` in rich mode with a supporting terminal.
+    #[must_use]
+    pub const fn supports_hyperlinks(&self) -> bool {
+        self.supports_hyperlinks
     }
 
     // =========================================================================
@@ -639,31 +673,13 @@ impl RichOutput {
     /// Print a success message.
     pub fn success(&self, message: &str) {
         trace!(mode = ?self.mode, "success");
-
-        let icon = self.theme.icons.get("success", self.use_unicode);
-        if self.is_rich() {
-            let styled = self.render_style(&self.theme.colors.success, message);
-            println!("{icon} {styled}");
-        } else if icon.is_empty() {
-            println!("OK: {message}");
-        } else {
-            println!("{icon} {message}");
-        }
+        println!("{}", self.format_success(message));
     }
 
     /// Print an error message.
     pub fn error(&self, message: &str) {
         trace!(mode = ?self.mode, "error");
-
-        let icon = self.theme.icons.get("error", self.use_unicode);
-        if self.is_rich() {
-            let styled = self.render_style(&self.theme.colors.error, message);
-            eprintln!("{icon} {styled}");
-        } else if icon.is_empty() {
-            eprintln!("ERROR: {message}");
-        } else {
-            eprintln!("{icon} {message}");
-        }
+        eprintln!("{}", self.format_error(message));
     }
 
     /// Print a warning message.
@@ -684,16 +700,7 @@ impl RichOutput {
     /// Print an info message.
     pub fn info(&self, message: &str) {
         trace!(mode = ?self.mode, "info");
-
-        let icon = self.theme.icons.get("info", self.use_unicode);
-        if self.is_rich() {
-            let styled = self.render_style(&self.theme.colors.info, message);
-            println!("{icon} {styled}");
-        } else if icon.is_empty() {
-            println!("INFO: {message}");
-        } else {
-            println!("{icon} {message}");
-        }
+        println!("{}", self.format_info(message));
     }
 
     /// Print a hint message.
@@ -811,14 +818,11 @@ impl RichOutput {
     /// Print a key-value pair.
     pub fn key_value(&self, key: &str, value: &str) {
         trace!(mode = ?self.mode, key = key, "key_value");
-
-        if self.is_rich() {
-            let styled_key = self.render_style(&self.theme.colors.key, key);
-            let styled_value = self.render_style(&self.theme.colors.value, value);
-            println!("{styled_key}: {styled_value}");
-        } else {
-            println!("{key}: {value}");
+        if self.is_json() && std::env::var_os("MS_KV_JSON").is_some() {
+            self.json_value(&serde_json::json!({ key: value }));
+            return;
         }
+        println!("{}", self.format_key_value(key, value));
     }
 
     /// Print a list of key-value pairs.
@@ -921,7 +925,9 @@ impl RichOutput {
         };
 
         let bar_width = 20;
-        let filled = (pct as usize * bar_width) / 100;
+        // Clamp to bar_width: when current > total, pct exceeds 100 and the raw
+        // `filled` would overshoot, making `bar_width - filled` underflow (panic).
+        let filled = ((pct as usize * bar_width) / 100).min(bar_width);
         let empty = bar_width - filled;
 
         let progress_chars = self.theme.progress_style.chars();
@@ -1089,6 +1095,92 @@ impl RichOutput {
             format!("{key}: {value}")
         }
     }
+
+    // =========================================================================
+    // Hyperlinks (OSC 8)
+    // =========================================================================
+
+    /// Print text as a clickable hyperlink using OSC 8 escape sequences.
+    ///
+    /// If the terminal supports hyperlinks (rich mode + capable terminal),
+    /// renders an OSC 8 sequence. Otherwise falls back to printing the text
+    /// with the URL in parentheses.
+    ///
+    /// In plain/JSON mode, never emits escape sequences.
+    pub fn print_hyperlink(&self, text: &str, url: &str) {
+        trace!(mode = ?self.mode, supports = self.supports_hyperlinks, "print_hyperlink");
+
+        print!("{}", self.format_hyperlink(text, url));
+        let _ = io::stdout().flush();
+    }
+
+    /// Print a hyperlink followed by a newline.
+    pub fn println_hyperlink(&self, text: &str, url: &str) {
+        trace!(mode = ?self.mode, supports = self.supports_hyperlinks, "println_hyperlink");
+        if let Some(file_path) = url.strip_prefix("file://") {
+            println!(
+                "{}",
+                self.format_file_hyperlink(text, std::path::Path::new(file_path))
+            );
+            return;
+        }
+
+        println!("{}", self.format_hyperlink(text, url));
+    }
+
+    /// Format text as a clickable hyperlink, returning the string.
+    ///
+    /// If the terminal supports hyperlinks:
+    ///   `\x1b]8;;URL\x1b\\TEXT\x1b]8;;\x1b\\`
+    ///
+    /// Otherwise returns `text (url)` for plain mode or `text` if the URL
+    /// would be redundant (text == url).
+    #[must_use]
+    pub fn format_hyperlink(&self, text: &str, url: &str) -> String {
+        if self.supports_hyperlinks {
+            format!("\x1b]8;;{url}\x1b\\{text}\x1b]8;;\x1b\\")
+        } else if self.is_plain() || self.is_json() {
+            if text == url {
+                text.to_string()
+            } else {
+                format!("{text} ({url})")
+            }
+        } else {
+            // Rich mode but no hyperlink support - just show text
+            text.to_string()
+        }
+    }
+
+    /// Format a file path as a clickable `file://` hyperlink.
+    ///
+    /// Converts the path to an absolute `file:///` URL for the OSC 8 link.
+    /// In plain mode, just returns the path string.
+    #[must_use]
+    pub fn format_file_hyperlink(&self, text: &str, path: &std::path::Path) -> String {
+        if self.supports_hyperlinks {
+            let abs_path = if path.is_absolute() {
+                path.to_path_buf()
+            } else {
+                std::env::current_dir().unwrap_or_default().join(path)
+            };
+            // RFC 8089 file URLs use forward slashes and an empty authority:
+            // "file:///C:/dir/file" on Windows, "file:///dir/file" on Unix. A
+            // naive format!("file://{}", display) emits backslashes and drops
+            // the third slash for drive-letter paths, which terminals reject.
+            let mut url_path = abs_path.display().to_string();
+            if cfg!(windows) {
+                url_path = url_path.replace('\\', "/");
+            }
+            let url = if url_path.starts_with('/') {
+                format!("file://{url_path}")
+            } else {
+                format!("file:///{url_path}")
+            };
+            self.format_hyperlink(text, &url)
+        } else {
+            text.to_string()
+        }
+    }
 }
 
 impl Default for RichOutput {
@@ -1104,6 +1196,7 @@ impl std::fmt::Debug for RichOutput {
             .field("width", &self.width)
             .field("color_system", &self.color_system)
             .field("use_unicode", &self.use_unicode)
+            .field("supports_hyperlinks", &self.supports_hyperlinks)
             .finish()
     }
 }
@@ -1207,5 +1300,82 @@ mod tests {
         let debug = format!("{output:?}");
         assert!(debug.contains("RichOutput"));
         assert!(debug.contains("Plain"));
+    }
+
+    // =========================================================================
+    // Hyperlink Tests
+    // =========================================================================
+
+    #[test]
+    fn test_plain_mode_no_hyperlinks() {
+        let output = RichOutput::plain();
+        assert!(!output.supports_hyperlinks());
+    }
+
+    #[test]
+    fn test_format_hyperlink_plain_different_text_and_url() {
+        let output = RichOutput::plain();
+        let result = output.format_hyperlink("click here", "https://example.com");
+        assert_eq!(result, "click here (https://example.com)");
+    }
+
+    #[test]
+    fn test_format_hyperlink_plain_same_text_and_url() {
+        let output = RichOutput::plain();
+        let result = output.format_hyperlink("https://example.com", "https://example.com");
+        assert_eq!(result, "https://example.com");
+    }
+
+    #[test]
+    fn test_format_hyperlink_with_osc8() {
+        // Create a RichOutput manually with hyperlink support enabled
+        let mut output = RichOutput::plain();
+        output.mode = OutputMode::Rich;
+        output.supports_hyperlinks = true;
+
+        let result = output.format_hyperlink("docs", "https://example.com/docs");
+        assert_eq!(
+            result,
+            "\x1b]8;;https://example.com/docs\x1b\\docs\x1b]8;;\x1b\\"
+        );
+    }
+
+    #[test]
+    fn test_format_hyperlink_rich_no_support() {
+        // Rich mode but terminal doesn't support hyperlinks
+        let mut output = RichOutput::plain();
+        output.mode = OutputMode::Rich;
+        output.supports_hyperlinks = false;
+
+        let result = output.format_hyperlink("docs", "https://example.com/docs");
+        // Should just return the text, no URL appended
+        assert_eq!(result, "docs");
+    }
+
+    #[test]
+    fn test_format_file_hyperlink_plain() {
+        let output = RichOutput::plain();
+        let result = output.format_file_hyperlink("main.rs", std::path::Path::new("/src/main.rs"));
+        assert_eq!(result, "main.rs");
+    }
+
+    #[test]
+    fn test_format_file_hyperlink_with_osc8() {
+        let mut output = RichOutput::plain();
+        output.mode = OutputMode::Rich;
+        output.supports_hyperlinks = true;
+
+        // An absolute path spelled the platform's way must yield an RFC 8089
+        // file URL: forward slashes, empty authority, leading slash before
+        // the drive letter on Windows.
+        #[cfg(not(windows))]
+        let (path, expected_link) = ("/src/main.rs", "\x1b]8;;file:///src/main.rs\x1b\\");
+        #[cfg(windows)]
+        let (path, expected_link) = (r"C:\src\main.rs", "\x1b]8;;file:///C:/src/main.rs\x1b\\");
+
+        let result = output.format_file_hyperlink("main.rs", std::path::Path::new(path));
+        assert!(result.contains(expected_link));
+        assert!(result.contains("main.rs"));
+        assert!(result.ends_with("\x1b]8;;\x1b\\"));
     }
 }

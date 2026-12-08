@@ -38,7 +38,7 @@ pub struct RemoteAddArgs {
     pub url: String,
 
     /// Remote type (filesystem|git|ru|jfp-cloud)
-    #[arg(long, default_value = "filesystem")]
+    #[arg(long, visible_alias = "type", default_value = "filesystem")]
     pub remote_type: String,
 
     /// Branch name (git remotes only)
@@ -76,6 +76,14 @@ pub struct RemoteAddArgs {
     /// Enable auto-sync for this remote
     #[arg(long)]
     pub auto_sync: bool,
+
+    /// Include skill IDs matching this glob (repeatable; default: all skills)
+    #[arg(long = "include", value_name = "GLOB")]
+    pub include_patterns: Vec<String>,
+
+    /// Exclude skill IDs matching this glob (repeatable; overrides --include)
+    #[arg(long = "exclude", value_name = "GLOB")]
+    pub exclude_patterns: Vec<String>,
 
     /// Disable this remote
     #[arg(long)]
@@ -197,8 +205,8 @@ fn add(ctx: &AppContext, args: &RemoteAddArgs) -> Result<()> {
         enabled: !args.disabled,
         direction,
         auto_sync: args.auto_sync,
-        exclude_patterns: Vec::new(),
-        include_patterns: Vec::new(),
+        exclude_patterns: args.exclude_patterns.clone(),
+        include_patterns: args.include_patterns.clone(),
     };
     config.upsert_remote(remote.clone());
     config.save()?;
@@ -243,6 +251,8 @@ fn list(ctx: &AppContext, _args: &RemoteListArgs) -> Result<()> {
                 .kv("URL", &remote.url)
                 .kv("Type", &format!("{:?}", remote.remote_type))
                 .kv("Direction", &format!("{:?}", remote.direction))
+                .kv("Include skill IDs", &remote.include_patterns.join(", "))
+                .kv("Exclude skill IDs", &remote.exclude_patterns.join(", "))
                 .kv("Enabled", &remote.enabled.to_string())
                 .kv("Auto sync", &remote.auto_sync.to_string())
                 .kv(
@@ -558,6 +568,31 @@ mod tests {
         } else {
             panic!("expected remote command");
         }
+    }
+
+    #[test]
+    fn parse_remote_add_skill_filters() {
+        let args = crate::cli::Cli::parse_from([
+            "ms",
+            "remote",
+            "add",
+            "shared",
+            "/tmp/skills",
+            "--include",
+            "rust-*",
+            "--include",
+            "python-*",
+            "--exclude",
+            "*-private",
+        ]);
+        let crate::cli::Commands::Remote(remote) = args.command else {
+            panic!("expected remote command");
+        };
+        let RemoteCommand::Add(add) = remote.command else {
+            panic!("expected add subcommand");
+        };
+        assert_eq!(add.include_patterns, ["rust-*", "python-*"]);
+        assert_eq!(add.exclude_patterns, ["*-private"]);
     }
 
     #[test]

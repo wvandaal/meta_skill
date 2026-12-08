@@ -31,6 +31,7 @@ impl Default for ContextCollectorConfig {
             scan_depth: 3,
             ignore_patterns: vec![
                 ".git".to_string(),
+                ".ms".to_string(),
                 "node_modules".to_string(),
                 "target".to_string(),
                 "dist".to_string(),
@@ -276,7 +277,9 @@ impl ContextCollector {
             revwalk.push_head().ok()?;
             for oid in revwalk.take(5).flatten() {
                 if let Ok(commit) = repo.find_commit(oid) {
-                    if let Some(summary) = commit.summary() {
+                    // git2 0.21: `summary()` returns `Result<Option<&str>, Error>`
+                    // (errors on non-UTF8). Skip commits whose summary isn't valid UTF-8.
+                    if let Ok(Some(summary)) = commit.summary() {
                         recent_commits.push(summary.to_string());
                     }
                 }
@@ -320,6 +323,7 @@ mod tests {
         assert_eq!(config.max_recent_files, 20);
         assert_eq!(config.scan_depth, 3);
         assert!(config.ignore_patterns.contains(&".git".to_string()));
+        assert!(config.ignore_patterns.contains(&".ms".to_string()));
     }
 
     #[test]

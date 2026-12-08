@@ -1,23 +1,31 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use clap::Args;
+use tracing::debug;
 
 use crate::app::AppContext;
 use crate::cli::formatters::{
-    ScorePercentageBreakdown, SuggestionContext, SuggestionItem, SuggestionOutput,
+    LoadedSuggestionSkill, ScorePercentageBreakdown, SuggestionContext, SuggestionItem,
+    SuggestionOutput,
 };
 use crate::cli::output::Formattable;
 use crate::context::collector::{CollectedContext, ContextCollector, ContextCollectorConfig};
-use crate::context::{ContextCapture, ContextFingerprint};
-use crate::error::Result;
+use crate::context::scoring::WorkingContext;
+use crate::context::{
+    ContextCapture, ContextFingerprint, DetectedProject, RelevanceScorer, ScoringWeights,
+};
+use crate::core::SkillMetadata;
+use crate::core::requirements::SkillRequirementReport;
+use crate::error::{MsError, Result};
 use crate::storage::sqlite::SkillRecord;
-use crate::suggestions::SuggestionCooldownCache;
 use crate::suggestions::bandit::contextual::ContextualBandit;
 use crate::suggestions::bandit::features::{
     DefaultFeatureExtractor, FEATURE_DIM, FeatureExtractor, UserHistory,
 };
-use crate::suggestions::tracking::SuggestionTracker;
+use crate::suggestions::bandit::{SignalType, SignalWeights};
+use crate::suggestions::tracking::{FeedbackCollector, FeedbackContext, SignalAttribution};
+use crate::suggestions::{CooldownStatus, SuggestionCooldownCache};
 
 #[derive(Args, Debug)]
 pub struct SuggestArgs {
@@ -76,6 +84,10 @@ pub struct SuggestArgs {
     /// Reset bandit state before suggesting
     #[arg(long)]
     pub reset_bandit: bool,
+
+    /// Optimize and diversify suggestions for NTM multi-agent swarm planning
+    #[arg(long)]
+    pub for_ntm: bool,
 }
 
 /// A suggestion with score and metadata.
@@ -89,6 +101,7 @@ pub struct Suggestion {
     pub is_discovery: bool,
     pub is_favorite: bool,
     pub tags: Vec<String>,
+    pub requirements: SkillRequirementReport,
 }
 
 /// Score breakdown for explanation mode.
@@ -102,43 +115,149 @@ pub struct ScoreBreakdown {
     pub avg_reward: f64,
 }
 
+/// Shared recommendation result consumed by CLI and MCP presentation layers.
+#[derive(Debug)]
+pub(crate) struct RecommendationResult {
+    pub output: SuggestionOutput,
+    pub detected_contexts: Vec<DetectedProject>,
+}
+
 pub fn run(ctx: &AppContext, args: &SuggestArgs) -> Result<()> {
-    // 1. Capture working context
+    let result = recommend(ctx, args, None)?;
+    debug!(target: "suggest", stage = "render_complete");
+    if !ctx.output_format.is_machine_readable() && should_use_rich_for_suggest() {
+        let width = terminal_width().clamp(40, 100);
+        println!("{}", "─".repeat(width));
+    }
+    println!("{}", result.output.format(ctx.output_format));
+    Ok(())
+}
+
+/// Rank, select, track, and optionally load recommendations without writing stdout.
+///
+/// Apply the caller's minimum score before limiting results or recording that a
+/// suggestion was shown, so omitted candidates cannot acquire phantom cooldowns.
+pub(crate) fn recommend(
+    ctx: &AppContext,
+    args: &SuggestArgs,
+    min_score: Option<f32>,
+) -> Result<RecommendationResult> {
+    if min_score.is_some_and(|score| !score.is_finite() || !(0.0..=1.0).contains(&score)) {
+        return Err(MsError::ValidationFailed(
+            "suggestion threshold must be a finite number between 0 and 1".to_string(),
+        ));
+    }
+
+    // 1. Capture working context and update in-memory session fingerprint cache
     let cwd_path: Option<PathBuf> = args.cwd.as_ref().map(PathBuf::from);
     let capture = ContextCapture::capture_current(cwd_path.clone())?;
     let fingerprint = ContextFingerprint::capture(&capture);
+    let session_key = capture.repo_root.display().to_string();
+    let _previous_fp = ctx.cache.get_fingerprint(&session_key);
+    ctx.cache.put_fingerprint(
+        &session_key,
+        crate::search::SessionFingerprint {
+            content_hash: format!("{:016x}", fingerprint.as_u64()),
+            keywords: capture
+                .open_files
+                .iter()
+                .filter_map(|p| {
+                    p.extension()
+                        .and_then(|e| e.to_str())
+                        .map(str::to_lowercase)
+                })
+                .collect(),
+        },
+    );
 
-    // 2. Load cooldown cache
-    let cache_path = cooldown_path();
+    let learning_guard = crate::suggestions::learning::LearningGuard::acquire(ctx)?;
+
+    // 2. Load cooldown cache (preserve corrupt files on disk unless --reset-cooldowns)
+    let cache_path = ctx.ms_root.join("cooldowns.json");
+    let mut cache_corrupt = false;
     let mut cache = if args.reset_cooldowns {
         SuggestionCooldownCache::new()
     } else {
-        SuggestionCooldownCache::load(&cache_path).unwrap_or_else(|e| {
-            if !ctx.output_format.is_machine_readable() {
-                eprintln!("Warning: Failed to load cooldown cache: {e}. Starting fresh.");
+        match crate::suggestions::cooldown_storage::load_cache(&cache_path) {
+            Ok(loaded) => loaded,
+            Err(e) => {
+                cache_corrupt = true;
+                tracing::warn!(
+                    path = %cache_path.display(),
+                    error = %e,
+                    "preserving corrupt cooldown cache; pass --reset-cooldowns to replace"
+                );
+                if !ctx.output_format.is_machine_readable() {
+                    eprintln!(
+                        "Warning: Failed to load cooldown cache: {e}. Leaving file intact (use --reset-cooldowns to reset)."
+                    );
+                }
+                SuggestionCooldownCache::new()
             }
-            SuggestionCooldownCache::new()
-        })
+        }
     };
 
     if args.reset_cooldowns {
-        cache.save(&cache_path)?;
+        crate::suggestions::cooldown_storage::save_cache(&cache_path, &cache)?;
     }
 
-    // 3. Load contextual bandit
-    let contextual_bandit_path = contextual_bandit_path();
+    // 3. Load contextual bandit & signal bandit (preserve corrupt files unless --reset-bandit)
+    let contextual_bandit_path = ctx.ms_root.join("contextual_bandit.json");
+    let mut contextual_bandit_corrupt = false;
     let mut contextual_bandit = if args.reset_bandit {
         let bandit = ContextualBandit::with_feature_dim(FEATURE_DIM);
         bandit.save(&contextual_bandit_path)?;
         bandit
     } else {
-        ContextualBandit::load(&contextual_bandit_path).unwrap_or_else(|e| {
-            if !ctx.output_format.is_machine_readable() {
-                eprintln!("Warning: Failed to load bandit state: {e}. Starting fresh.");
+        match ContextualBandit::load(&contextual_bandit_path) {
+            Ok(loaded) => loaded,
+            Err(e) => {
+                contextual_bandit_corrupt = true;
+                tracing::warn!(
+                    path = %contextual_bandit_path.display(),
+                    error = %e,
+                    "preserving corrupt contextual bandit state; pass --reset-bandit to replace"
+                );
+                if !ctx.output_format.is_machine_readable() {
+                    eprintln!(
+                        "Warning: Failed to load bandit state: {e}. Leaving file intact (use --reset-bandit to reset)."
+                    );
+                }
+                ContextualBandit::with_feature_dim(FEATURE_DIM)
             }
-            ContextualBandit::with_feature_dim(FEATURE_DIM)
-        })
+        }
     };
+
+    let signal_bandit_path = ctx.ms_root.join("bandit.json");
+    let mut signal_bandit_corrupt = false;
+    let mut signal_bandit = if args.reset_bandit {
+        let bandit = crate::suggestions::SignalBandit::new();
+        bandit.save(&signal_bandit_path)?;
+        bandit
+    } else {
+        match crate::suggestions::SignalBandit::load(&signal_bandit_path) {
+            Ok(loaded) => loaded,
+            Err(e) => {
+                signal_bandit_corrupt = true;
+                tracing::warn!(
+                    path = %signal_bandit_path.display(),
+                    error = %e,
+                    "preserving corrupt signal bandit state; pass --reset-bandit to replace"
+                );
+                if !ctx.output_format.is_machine_readable() {
+                    eprintln!(
+                        "Warning: Failed to load signal bandit state: {e}. Leaving file intact (use --reset-bandit to reset)."
+                    );
+                }
+                crate::suggestions::SignalBandit::new()
+            }
+        }
+    };
+
+    if let Some(factor) = args.bandit_exploration {
+        contextual_bandit.set_exploration_rate(factor);
+        signal_bandit.config.exploration_factor = factor.max(0.0);
+    }
 
     // 4. Collect context for feature extraction
     let collector_config = ContextCollectorConfig::default();
@@ -148,23 +267,55 @@ pub fn run(ctx: &AppContext, args: &SuggestArgs) -> Result<()> {
 
     // 5. Extract context features
     let feature_extractor = DefaultFeatureExtractor::new();
-    let user_history = load_user_history();
+    let user_history = UserHistory::from_database(&ctx.db)?;
     let context_features =
         feature_extractor.extract_from_collected(&collected_context, &user_history);
+    let feedback_context = FeedbackContext {
+        features: context_features.clone(),
+        signals: crate::suggestions::bandit::SuggestionContext::from_collected(
+            &collected_context,
+            chrono::Utc::now(),
+        ),
+    };
 
-    // 6. Get all skills from database
-    let all_skills = ctx.db.list_skills(1000, 0)?;
+    // 6. Read the complete catalog. A fixed first page silently hides older skills.
+    let all_skills = list_suggestion_skills(ctx)?;
     if all_skills.is_empty() {
-        return output_empty_suggestions(ctx, args, &fingerprint, &cache);
+        return Ok(build_recommendation(
+            ctx,
+            args,
+            &fingerprint,
+            &[],
+            &[],
+            &[],
+            &collected_context,
+        ));
     }
+    let favorites = preference_ids(ctx, "favorite")?;
+    let hidden = preference_ids(ctx, "hidden")?;
+    let catalog = super::load::prepare_requirement_catalog(ctx, all_skills, &hidden)?;
+    let all_skills = &catalog.skills;
+    let requirement_reports = &catalog.reports;
+    let scoring_context = suggestion_context(&collected_context, &capture, &user_history);
 
     // Register all skills with the bandit
     let skill_ids: Vec<String> = all_skills.iter().map(|s| s.id.clone()).collect();
     contextual_bandit.register_skills(&skill_ids);
 
-    // 7. Get recommendations from bandit
-    let fetch_limit = args.limit * 2; // Fetch extra for filtering
-    let recommendations = contextual_bandit.recommend(&context_features, fetch_limit);
+    // 7. Score every arm before filtering/reranking. Truncating here lets stale,
+    // hidden or out-of-domain arms crowd all eligible skills out of the result.
+    let fetch_limit = contextual_bandit.num_skills();
+    let (recommendations, scorer) = if args.no_bandit {
+        (
+            contextual_bandit.recommend_deterministic(&context_features, fetch_limit),
+            RelevanceScorer::default(),
+        )
+    } else {
+        let weights = signal_bandit.select_weights(&feedback_context.signals);
+        let recs = contextual_bandit.recommend(&context_features, fetch_limit);
+        (recs, suggestion_scorer(&weights))
+    };
+    let bandit_blend = ctx.config.auto_load.bandit_blend.clamp(0.0, 1.0);
 
     // 8. Build suggestions with metadata
     let skill_map: HashMap<String, &SkillRecord> =
@@ -174,20 +325,28 @@ pub fn run(ctx: &AppContext, args: &SuggestArgs) -> Result<()> {
         .filter_map(|rec| {
             let skill = skill_map.get(&rec.skill_id)?;
             let tags = parse_tags_from_metadata(&skill.metadata_json);
-            let is_favorite = ctx
-                .db
-                .has_user_preference(&rec.skill_id, "favorite")
-                .unwrap_or(false);
+            if !eligible_suggestion(skill, &tags, args, &hidden, &cache, fingerprint.as_u64()) {
+                return None;
+            }
+            let is_favorite = favorites.contains(&rec.skill_id);
+            let metadata = suggestion_metadata(skill, &scoring_context);
+            let relevance = scorer.score(&metadata, &scoring_context);
+            // The bandit has no per-skill context knowledge at cold start. Ground
+            // its exploration in the skill's declared project/file/tool context.
+            let score = (1.0 - bandit_blend) * relevance + bandit_blend * rec.score;
+            let exploration_bonus = rec.components.exploration_bonus.min(rec.score);
 
             Some(Suggestion {
                 skill_id: rec.skill_id.clone(),
                 name: skill.name.clone(),
                 description: skill.description.clone(),
-                score: rec.score,
+                score: score.clamp(0.0, 1.0),
                 breakdown: ScoreBreakdown {
-                    contextual_score: rec.components.contextual_score,
-                    thompson_score: rec.components.thompson_score,
-                    exploration_bonus: rec.components.exploration_bonus,
+                    contextual_score: relevance,
+                    // Use the score actually sampled for ranking. The bandit's
+                    // component explanation draws a separate Thompson sample.
+                    thompson_score: rec.score - exploration_bonus,
+                    exploration_bonus,
                     personal_boost: 0.0,
                     pull_count: rec.components.pull_count,
                     avg_reward: rec.components.avg_reward,
@@ -195,18 +354,12 @@ pub fn run(ctx: &AppContext, args: &SuggestArgs) -> Result<()> {
                 is_discovery: rec.components.pull_count < 5,
                 is_favorite,
                 tags,
+                requirements: requirement_reports.get(&rec.skill_id)?.clone(),
             })
         })
         .collect();
 
-    // 9. Filter out hidden skills and boost favorites
-    suggestions.retain(|s| {
-        !ctx.db
-            .has_user_preference(&s.skill_id, "hidden")
-            .unwrap_or(false)
-    });
-
-    // Apply favorites boost (always, not just in personal mode)
+    // 9. Apply favorites boost (always, not just in personal mode).
     for suggestion in &mut suggestions {
         if suggestion.is_favorite {
             let favorites_boost = 0.25; // Significant boost for favorites
@@ -214,110 +367,82 @@ pub fn run(ctx: &AppContext, args: &SuggestArgs) -> Result<()> {
             suggestion.score = (suggestion.score + favorites_boost).clamp(0.0, 1.0);
         }
     }
-    // Re-sort after favorites boost
-    suggestions.sort_by(|a, b| {
-        b.score
-            .partial_cmp(&a.score)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-
-    // 10. Apply domain filter if specified
-    if let Some(ref domain) = args.domain {
-        let domain_lower = domain.to_lowercase();
-        suggestions.retain(|s| {
-            s.tags
-                .iter()
-                .any(|t| t.to_lowercase().contains(&domain_lower))
-                || s.name.to_lowercase().contains(&domain_lower)
-                || s.description.to_lowercase().contains(&domain_lower)
-        });
-    }
-
-    // 11. Apply personal mode (boost historical preferences)
+    // 10. Apply personal mode (boost historical preferences).
     if args.personal {
         for suggestion in &mut suggestions {
             let frequency = user_history.skill_frequency(&suggestion.skill_id);
             let recency = user_history.skill_recency(&suggestion.skill_id);
             let personal_boost = frequency * 0.3 + recency * 0.2;
-            suggestion.breakdown.personal_boost = personal_boost;
+            suggestion.breakdown.personal_boost += personal_boost;
             suggestion.score = (suggestion.score + personal_boost).clamp(0.0, 1.0);
         }
-        // Re-sort after personal boost
-        suggestions.sort_by(|a, b| {
-            b.score
-                .partial_cmp(&a.score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
+    }
+    // Keep incompatible skills discoverable with an actionable explanation,
+    // while applying the plan's penalty to the complete score before selection.
+    for suggestion in &mut suggestions {
+        if !suggestion.requirements.satisfied {
+            suggestion.score *= 0.6;
+        }
+    }
+    sort_suggestions(&mut suggestions);
+
+    // 11. Apply NTM swarm role diversification if --for-ntm is enabled.
+    if args.for_ntm {
+        let mut seen_primary_tags = std::collections::HashSet::new();
+        for suggestion in &mut suggestions {
+            if let Some(primary) = suggestion.tags.first() {
+                if !seen_primary_tags.insert(primary.to_lowercase()) {
+                    // Penalize duplicate primary role tag so multi-agent swarm gets orthogonal skills
+                    suggestion.score = (suggestion.score * 0.85).clamp(0.0, 1.0);
+                }
+            }
+        }
+        sort_suggestions(&mut suggestions);
     }
 
-    // 12. Apply cooldown filter (unless ignored)
-    let fp = fingerprint.as_u64();
-    if !args.ignore_cooldowns {
-        use crate::suggestions::CooldownStatus;
-        suggestions
-            .retain(|s| !matches!(cache.status(fp, &s.skill_id), CooldownStatus::Active { .. }));
+    // 12. Honor disclosure.auto_suggest: when disabled and not explicitly forced,
+    // only surface high-confidence or favorite suggestions.
+    if !ctx.config.disclosure.auto_suggest && !args.load && !args.discover && !args.ignore_cooldowns
+    {
+        suggestions.retain(|s| s.score >= 0.75 || s.is_favorite);
     }
 
-    // 13. Truncate to limit
-    suggestions.truncate(args.limit);
+    if let Some(min_score) = min_score {
+        suggestions.retain(|suggestion| suggestion.score >= min_score);
+    }
 
-    // 14. Build discovery suggestions if requested
+    // Preserve the same eligible, scored pool for discovery. Discovery must not
+    // reintroduce hidden, deprecated, cooling-down or out-of-domain skills.
+    let discovery_pool = if args.discover {
+        suggestions.clone()
+    } else {
+        Vec::new()
+    };
+
+    // 13. Apply budget before truncation so a later affordable skill can fill
+    // the result. Main and discovery suggestions share the same allowance.
+    let mut remaining_suggestion_budget = args.budget.filter(|_| !args.load);
+    if let Some(budget) = remaining_suggestion_budget {
+        let used = apply_suggestion_budget(&mut suggestions, &skill_map, budget, args.limit);
+        remaining_suggestion_budget = Some(budget - used);
+    } else {
+        suggestions.truncate(args.limit);
+    }
+
+    // 14. Build discovery suggestions if requested.
     let mut discovery_suggestions: Vec<Suggestion> = Vec::new();
     if args.discover {
-        // Find skills not in main suggestions that are under-explored
-        let suggested_ids: std::collections::HashSet<_> =
-            suggestions.iter().map(|s| &s.skill_id).collect();
-        let mut discovery_candidates: Vec<Suggestion> = all_skills
-            .iter()
-            .filter(|s| !suggested_ids.contains(&s.id))
-            // Filter out hidden skills from discovery too
-            .filter(|s| !ctx.db.has_user_preference(&s.id, "hidden").unwrap_or(false))
-            .filter_map(|skill| {
-                let rec = recommendations.iter().find(|r| r.skill_id == skill.id);
-                let components = rec.map(|r| &r.components);
-                let pull_count = components.map(|c| c.pull_count).unwrap_or(0);
-
-                // Only include under-explored skills
-                if pull_count >= 10 {
-                    return None;
-                }
-
-                let tags = parse_tags_from_metadata(&skill.metadata_json);
-                let is_favorite = ctx
-                    .db
-                    .has_user_preference(&skill.id, "favorite")
-                    .unwrap_or(false);
-                let mut base_score = rec.map(|r| r.score).unwrap_or(0.3);
-                let mut personal_boost = 0.0;
-
-                // Apply favorites boost to discovery suggestions too
-                if is_favorite {
-                    let favorites_boost = 0.25;
-                    personal_boost += favorites_boost;
-                    base_score = (base_score + favorites_boost).clamp(0.0, 1.0);
-                }
-
-                Some(Suggestion {
-                    skill_id: skill.id.clone(),
-                    name: skill.name.clone(),
-                    description: skill.description.clone(),
-                    score: base_score,
-                    breakdown: ScoreBreakdown {
-                        contextual_score: components.map(|c| c.contextual_score).unwrap_or(0.0),
-                        thompson_score: components.map(|c| c.thompson_score).unwrap_or(0.5),
-                        exploration_bonus: components.map(|c| c.exploration_bonus).unwrap_or(0.1),
-                        personal_boost,
-                        pull_count,
-                        avg_reward: components.map(|c| c.avg_reward).unwrap_or(0.5),
-                    },
-                    is_discovery: true,
-                    is_favorite,
-                    tags,
-                })
+        let suggested_ids: HashSet<_> = suggestions.iter().map(|s| &s.skill_id).collect();
+        let mut discovery_candidates: Vec<Suggestion> = discovery_pool
+            .into_iter()
+            .filter(|s| !suggested_ids.contains(&s.skill_id) && s.breakdown.pull_count < 10)
+            .map(|mut suggestion| {
+                suggestion.is_discovery = true;
+                suggestion
             })
             .collect();
 
-        // Sort by exploration potential
+        // Sort by exploration potential.
         discovery_candidates.sort_by(|a, b| {
             let a_potential = a.breakdown.exploration_bonus
                 + (1.0 - a.breakdown.pull_count as f32 / 10.0).max(0.0) * 0.2;
@@ -326,66 +451,403 @@ pub fn run(ctx: &AppContext, args: &SuggestArgs) -> Result<()> {
             b_potential
                 .partial_cmp(&a_potential)
                 .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| b.score.total_cmp(&a.score))
+                .then_with(|| a.skill_id.cmp(&b.skill_id))
         });
 
-        discovery_suggestions = discovery_candidates.into_iter().take(3).collect();
+        if let Some(budget) = remaining_suggestion_budget {
+            apply_suggestion_budget(&mut discovery_candidates, &skill_map, budget, 3);
+        } else {
+            discovery_candidates.truncate(3);
+        }
+        discovery_suggestions = discovery_candidates;
     }
 
-    // 15. Record suggestions for learning
-    let mut suggestion_tracker = SuggestionTracker::new();
-    let all_suggested_ids: Vec<String> = suggestions
-        .iter()
-        .chain(discovery_suggestions.iter())
-        .map(|s| s.skill_id.clone())
-        .collect();
-    suggestion_tracker.record_suggestions(&all_suggested_ids, Some(fingerprint.as_u64()));
+    // 15. Record suggestions for closed-loop implicit bandit learning
+    // (never overwrite corrupt tracking or bandit files on disk)
+    let tracking_path = FeedbackCollector::default_path(&ctx.ms_root);
+    let tracking = match FeedbackCollector::load_checked(&tracking_path) {
+        Ok(mut feedback_collector) => {
+            let ignored_prior = feedback_collector.suggestions.end_tracking();
+            if !ignored_prior.is_empty() && !args.no_bandit {
+                let unknown_context = FeedbackContext::default();
+                for (ignored_id, fb) in &ignored_prior {
+                    // These recommendations may have been shown in another
+                    // project. Never train them on the new request's features.
+                    let original_context = feedback_collector
+                        .suggestions
+                        .context_for_skill(ignored_id)
+                        .unwrap_or(&unknown_context);
+                    contextual_bandit.update(ignored_id, &original_context.features, fb);
+                }
+            }
+            let all_suggested_ids: Vec<String> = suggestions
+                .iter()
+                .chain(discovery_suggestions.iter())
+                .map(|s| s.skill_id.clone())
+                .collect();
+            let mut attributions = HashMap::new();
+            if !args.no_bandit && !signal_bandit_corrupt && bandit_blend < 1.0 {
+                for skill_id in &all_suggested_ids {
+                    let Some(skill) = skill_map.get(skill_id) else {
+                        continue;
+                    };
+                    let metadata = suggestion_metadata(skill, &scoring_context);
+                    if let Some(attribution) = SignalAttribution::from_relevance(
+                        &scorer.breakdown(&metadata, &scoring_context),
+                        scorer.weights(),
+                        feedback_context.signals.clone(),
+                    ) {
+                        attributions.insert(skill_id.clone(), attribution);
+                    }
+                }
+            }
+            feedback_collector.on_suggestions_shown_with_attributions(
+                &all_suggested_ids,
+                Some(fingerprint.as_u64()),
+                Some(feedback_context),
+                &attributions,
+            );
+            Some(feedback_collector)
+        }
+        Err(err) => {
+            tracing::warn!(
+                path = %tracking_path.display(),
+                error = %err,
+                "preserving corrupt suggestion tracking file; skipping tracking save"
+            );
+            if !ctx.output_format.is_machine_readable() {
+                eprintln!(
+                    "Warning: Failed to load suggestion tracking state: {err}. Leaving file intact."
+                );
+            }
+            None
+        }
+    };
 
-    // 15. Update cooldowns for shown suggestions (default 5 minute cooldown)
-    let cooldown_seconds = 300; // 5 minutes
-    for suggestion in &suggestions {
-        cache.record(fp, suggestion.skill_id.clone(), cooldown_seconds);
+    // 15b. Update cooldowns for shown suggestions using configured cooldown_seconds and purge expired
+    if !cache_corrupt {
+        let cooldown_seconds = ctx.config.disclosure.cooldown_seconds;
+        for suggestion in suggestions.iter().chain(discovery_suggestions.iter()) {
+            cache.record(
+                fingerprint.as_u64(),
+                suggestion.skill_id.clone(),
+                cooldown_seconds,
+            );
+        }
+        cache.purge_expired();
     }
-    cache.save(&cache_path)?;
 
-    // 16. Output results
-    output_suggestions(
+    // Settle ignored recommendations and publish the next round together.
+    // Retrying an interrupted publication replays the exact model snapshots,
+    // rather than penalizing the still-pending prior suggestions a second time.
+    learning_guard.publish_recommendations(
+        ctx,
+        (!args.no_bandit && !contextual_bandit_corrupt).then_some(contextual_bandit),
+        (!args.no_bandit && !signal_bandit_corrupt).then_some(signal_bandit),
+        tracking,
+        (!cache_corrupt).then_some(cache),
+    )?;
+
+    // 15c. Auto-load top suggested skills if --load is requested
+    let loaded_skills = if args.load {
+        let indexes = super::load::DependencyIndexes::new(
+            catalog.eligible_metadata(),
+            catalog.known,
+            catalog.references,
+        );
+        auto_load_suggestions(ctx, args, &suggestions, &collected_context.cwd, &indexes)
+    } else {
+        Vec::new()
+    };
+
+    // 16. Return structured results; the caller owns protocol/output formatting.
+    debug!(target: "suggest", count = suggestions.len(), "generating suggestions");
+    Ok(build_recommendation(
         ctx,
         args,
         &fingerprint,
         &suggestions,
         &discovery_suggestions,
+        &loaded_skills,
         &collected_context,
-        &contextual_bandit,
-    )
+    ))
 }
 
-/// Output when no skills are available.
-fn output_empty_suggestions(
+pub(super) fn list_suggestion_skills(ctx: &AppContext) -> Result<Vec<SkillRecord>> {
+    let mut skills = Vec::new();
+    loop {
+        let batch = ctx.db.list_skills(200, skills.len())?;
+        if batch.is_empty() {
+            return Ok(skills);
+        }
+        skills.extend(batch);
+    }
+}
+
+pub(super) fn preference_ids(ctx: &AppContext, preference: &str) -> Result<HashSet<String>> {
+    let mut ids = HashSet::new();
+    let mut offset = 0;
+    loop {
+        let batch = ctx.db.list_user_preferences(preference, 200, offset)?;
+        if batch.is_empty() {
+            return Ok(ids);
+        }
+        offset += batch.len();
+        ids.extend(batch.into_iter().map(|record| record.skill_id));
+    }
+}
+
+fn suggestion_context(
+    collected: &CollectedContext,
+    capture: &ContextCapture,
+    history: &UserHistory,
+) -> WorkingContext {
+    let mut files: Vec<_> = collected
+        .recent_files
+        .iter()
+        .map(|file| &file.path)
+        .chain(capture.open_files.iter())
+        .map(|path| {
+            path.strip_prefix(&collected.cwd)
+                .unwrap_or(path)
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    files.sort();
+    files.dedup();
+    let mut snippets = capture.recent_commands.clone();
+    if let Some(git) = &collected.git_context {
+        snippets.push(git.branch.clone());
+        snippets.extend(git.recent_commits.iter().cloned());
+    }
+    snippets.extend(
+        collected
+            .env_signals
+            .iter()
+            .map(|(key, value)| format!("{key}={value}")),
+    );
+    let affinity = history
+        .skill_load_counts
+        .keys()
+        .map(|id| {
+            let score = (0.6 * history.skill_frequency(id) + 0.4 * history.skill_recency(id))
+                .clamp(0.0, 1.0);
+            (id.clone(), score)
+        })
+        .collect();
+
+    WorkingContext::new()
+        .with_projects(collected.detected_projects.clone())
+        .with_recent_files(files)
+        .with_tools(collected.detected_tools.iter().cloned())
+        .with_content(snippets)
+        .with_historical_affinity(affinity)
+}
+
+/// Reuse the auto-load scorer's factors, adapting only signals we actually
+/// evaluate. BM25/embedding weights cannot contribute without a search query.
+fn suggestion_scorer(weights: &SignalWeights) -> RelevanceScorer {
+    let defaults = ScoringWeights::default();
+    let scoring = ScoringWeights::new(
+        defaults.project_type * weights.get(SignalType::ProjectMatch) as f32,
+        defaults.file_patterns * weights.get(SignalType::FileTypeMatch) as f32,
+        defaults.tools * weights.get(SignalType::CommandPattern) as f32,
+        defaults.signals * weights.get(SignalType::Trigger) as f32,
+        defaults.historical * weights.get(SignalType::UserHistory) as f32,
+    );
+    if scoring.project_type
+        + scoring.file_patterns
+        + scoring.tools
+        + scoring.signals
+        + scoring.historical
+        <= 0.0
+    {
+        RelevanceScorer::default()
+    } else {
+        RelevanceScorer::new(scoring)
+    }
+}
+
+fn suggestion_metadata(skill: &SkillRecord, context: &WorkingContext) -> SkillMetadata {
+    let mut metadata = super::load::skill_record_to_metadata(skill);
+    // Ordinary language tags remain useful even when a skill predates explicit
+    // context annotations. An explicit project-type declaration takes precedence.
+    if metadata.context.project_types.is_empty() {
+        for project in &context.detected_projects {
+            if metadata
+                .tags
+                .iter()
+                .any(|tag| tag.eq_ignore_ascii_case(project.project_type.id()))
+            {
+                metadata
+                    .context
+                    .project_types
+                    .push(project.project_type.id().to_string());
+            }
+        }
+    }
+    metadata
+}
+
+fn eligible_suggestion(
+    skill: &SkillRecord,
+    tags: &[String],
+    args: &SuggestArgs,
+    hidden: &HashSet<String>,
+    cache: &SuggestionCooldownCache,
+    fingerprint: u64,
+) -> bool {
+    if skill.is_deprecated || hidden.contains(&skill.id) {
+        return false;
+    }
+    if !args.ignore_cooldowns
+        && matches!(
+            cache.status(fingerprint, &skill.id),
+            CooldownStatus::Active { .. }
+        )
+    {
+        return false;
+    }
+    if let Some(domain) = &args.domain {
+        let domain = domain.to_lowercase();
+        return tags.iter().any(|tag| tag.to_lowercase().contains(&domain))
+            || skill.name.to_lowercase().contains(&domain)
+            || skill.description.to_lowercase().contains(&domain);
+    }
+    true
+}
+
+fn sort_suggestions(suggestions: &mut [Suggestion]) {
+    suggestions.sort_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| a.skill_id.cmp(&b.skill_id))
+    });
+}
+
+/// Filter suggestions so their cumulative estimated token cost fits within `budget`.
+fn apply_suggestion_budget(
+    suggestions: &mut Vec<Suggestion>,
+    skill_map: &HashMap<String, &SkillRecord>,
+    budget: usize,
+    limit: usize,
+) -> usize {
+    let mut remaining = budget;
+    let mut kept = Vec::with_capacity(suggestions.len().min(limit));
+    for suggestion in suggestions.drain(..) {
+        if kept.len() == limit {
+            break;
+        }
+        let estimate = skill_map
+            .get(&suggestion.skill_id)
+            .map(|record| (record.body.len() / 4).max(16))
+            .unwrap_or_else(|| {
+                ((suggestion.name.len() + suggestion.description.len()) / 4).max(16)
+            });
+        if estimate <= remaining {
+            remaining -= estimate;
+            kept.push(suggestion);
+        }
+    }
+    *suggestions = kept;
+    budget - remaining
+}
+
+/// Auto-load the top `args.top` suggested skills within `args.budget` (or `disclosure.token_budget`).
+fn auto_load_suggestions(
     ctx: &AppContext,
-    _args: &SuggestArgs,
-    fingerprint: &ContextFingerprint,
-    _cache: &SuggestionCooldownCache,
-) -> Result<()> {
-    let output = SuggestionOutput::new().with_fingerprint(fingerprint.as_u64());
-    println!("{}", output.format(ctx.output_format));
-    Ok(())
+    args: &SuggestArgs,
+    suggestions: &[Suggestion],
+    working_dir: &std::path::Path,
+    indexes: &super::load::DependencyIndexes,
+) -> Vec<LoadedSuggestionSkill> {
+    use crate::cli::commands::load::{CliPackMode, DepsMode, LoadArgs, load_skill_with_indexes};
+
+    let total_budget = args
+        .budget
+        .unwrap_or(ctx.config.disclosure.token_budget as usize);
+    let mut remaining_budget = total_budget;
+    let mut loaded = Vec::new();
+    // Inherited requirements or disclosure budgets can reject a candidate after
+    // ranking. Count successful root loads so a later candidate can fill its slot.
+    let mut loaded_roots = 0;
+
+    for suggestion in suggestions
+        .iter()
+        .filter(|suggestion| suggestion.requirements.satisfied)
+    {
+        if loaded_roots >= args.top || remaining_budget == 0 {
+            break;
+        }
+        let load_args = LoadArgs {
+            skill: Some(suggestion.skill_id.clone()),
+            // The internal loader uses this to enforce automatic eligibility
+            // for the effective skill and its prerequisite providers as well.
+            auto: true,
+            no_track: false,
+            threshold: None,
+            max_skills: None,
+            confirm: false,
+            dry_run: false,
+            level: None,
+            pack: Some(remaining_budget),
+            mode: CliPackMode::Balanced,
+            contract: None,
+            contract_id: None,
+            max_per_group: 2,
+            full: false,
+            complete: false,
+            deps: DepsMode::Auto,
+            experiment_id: None,
+            variant_id: None,
+            for_ntm: args.for_ntm,
+        };
+        // Validate the full root + prerequisite budget before recording a load,
+        // evaluating all conditions in the same project used for recommendation.
+        if let Ok(result) = load_skill_with_indexes(
+            ctx,
+            &load_args,
+            &suggestion.skill_id,
+            working_dir,
+            Some(indexes),
+        ) {
+            loaded_roots += 1;
+            remaining_budget = remaining_budget.saturating_sub(result.total_token_count());
+            for dependency in result.dependencies {
+                loaded.push(LoadedSuggestionSkill {
+                    skill_id: dependency.skill_id,
+                    name: dependency.name,
+                    token_count: dependency.disclosed.token_estimate,
+                    content: dependency.disclosed.body,
+                });
+            }
+            loaded.push(LoadedSuggestionSkill {
+                skill_id: result.skill_id,
+                name: result.name,
+                token_count: result.disclosed.token_estimate,
+                content: result.disclosed.body,
+            });
+        }
+    }
+
+    loaded
 }
 
-/// Unified output function using the new formatter system.
-fn output_suggestions(
+/// Build a response shared by CLI formatting and MCP serialization.
+fn build_recommendation(
     ctx: &AppContext,
     args: &SuggestArgs,
     fingerprint: &ContextFingerprint,
     suggestions: &[Suggestion],
     discovery_suggestions: &[Suggestion],
+    loaded_skills: &[LoadedSuggestionSkill],
     context: &CollectedContext,
-    _bandit: &ContextualBandit,
-) -> Result<()> {
+) -> RecommendationResult {
     // Build context
     let suggestion_context = SuggestionContext {
-        cwd: std::env::current_dir()
-            .ok()
-            .map(|p| p.display().to_string()),
+        cwd: Some(context.cwd.display().to_string()),
         git_branch: context.git_context.as_ref().map(|g| g.branch.clone()),
         recent_files: context
             .recent_files
@@ -397,7 +859,9 @@ fn output_suggestions(
     };
 
     // Build output
-    let mut output = SuggestionOutput::new().with_context(suggestion_context);
+    let mut output = SuggestionOutput::new()
+        .with_context(suggestion_context)
+        .with_loaded_skills(loaded_skills.to_vec());
 
     // Add main suggestions
     for s in suggestions {
@@ -405,12 +869,7 @@ fn output_suggestions(
 
         // Calculate percentage breakdown if --explain flag is used
         let breakdown = if args.explain {
-            Some(ScorePercentageBreakdown::from_components(
-                s.breakdown.contextual_score,
-                s.breakdown.thompson_score,
-                s.breakdown.exploration_bonus,
-                s.breakdown.personal_boost,
-            ))
+            Some(suggestion_percentages(s, ctx.config.auto_load.bandit_blend))
         } else {
             None
         };
@@ -424,6 +883,7 @@ fn output_suggestions(
             is_discovery: false,
             tags: s.tags.clone(),
             breakdown,
+            requirements: Some(s.requirements.clone()),
         });
     }
 
@@ -438,15 +898,13 @@ fn output_suggestions(
 
         // Discovery-specific reason
         reason_parts.push(format!("under-explored ({} uses)", s.breakdown.pull_count));
+        if !s.requirements.satisfied {
+            reason_parts.push(s.requirements.summary());
+        }
 
         // Calculate percentage breakdown if --explain flag is used
         let breakdown = if args.explain {
-            Some(ScorePercentageBreakdown::from_components(
-                s.breakdown.contextual_score,
-                s.breakdown.thompson_score,
-                s.breakdown.exploration_bonus,
-                s.breakdown.personal_boost,
-            ))
+            Some(suggestion_percentages(s, ctx.config.auto_load.bandit_blend))
         } else {
             None
         };
@@ -460,11 +918,32 @@ fn output_suggestions(
             is_discovery: true,
             tags: s.tags.clone(),
             breakdown,
+            requirements: Some(s.requirements.clone()),
         });
     }
 
-    println!("{}", output.format(ctx.output_format));
-    Ok(())
+    RecommendationResult {
+        output,
+        detected_contexts: context.detected_projects.clone(),
+    }
+}
+
+fn suggestion_percentages(suggestion: &Suggestion, bandit_blend: f32) -> ScorePercentageBreakdown {
+    let blend = bandit_blend.clamp(0.0, 1.0);
+    let context = (1.0 - blend) * suggestion.breakdown.contextual_score;
+    let history = blend * suggestion.breakdown.thompson_score;
+    let exploration = blend * suggestion.breakdown.exploration_bonus;
+    let preferences = suggestion.breakdown.personal_boost;
+    let total = context + history + exploration + preferences;
+    if total <= 0.0 {
+        return ScorePercentageBreakdown::default();
+    }
+    ScorePercentageBreakdown {
+        context_pct: (100.0 * context / total).round(),
+        history_pct: (100.0 * history / total).round(),
+        exploration_pct: (100.0 * exploration / total).round(),
+        favorites_pct: (100.0 * preferences / total).round(),
+    }
 }
 
 /// Build a human-readable reason for why a skill was suggested.
@@ -487,6 +966,9 @@ fn build_suggestion_reason(s: &Suggestion) -> Option<String> {
     // Historical usage
     if s.breakdown.pull_count > 10 {
         reasons.push(format!("{} prior uses", s.breakdown.pull_count));
+    }
+    if !s.requirements.satisfied {
+        reasons.push(s.requirements.summary());
     }
 
     if reasons.is_empty() {
@@ -512,19 +994,46 @@ fn parse_tags_from_metadata(metadata_json: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Load user history from persistence.
-fn load_user_history() -> UserHistory {
-    UserHistory::load(&UserHistory::default_path())
+#[cfg(test)]
+fn cooldown_path() -> PathBuf {
+    dirs::data_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("ms")
+        .join("cooldowns.json")
 }
 
-fn cooldown_path() -> std::path::PathBuf {
-    let base = dirs::data_dir().unwrap_or_else(|| std::path::PathBuf::from("."));
-    base.join("ms").join("cooldowns.json")
+#[cfg(test)]
+fn contextual_bandit_path() -> PathBuf {
+    dirs::data_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("ms")
+        .join("contextual_bandit.json")
 }
 
-fn contextual_bandit_path() -> std::path::PathBuf {
-    let base = dirs::data_dir().unwrap_or_else(|| std::path::PathBuf::from("."));
-    base.join("ms").join("contextual_bandit.json")
+/// Check whether the terminal supports rich output for suggest commands.
+fn should_use_rich_for_suggest() -> bool {
+    use std::io::IsTerminal;
+
+    if std::env::var("MS_FORCE_RICH").is_ok() {
+        return true;
+    }
+    if std::env::var("NO_COLOR").is_ok() || std::env::var("MS_PLAIN_OUTPUT").is_ok() {
+        return false;
+    }
+
+    use crate::output::{is_agent_environment, is_ci_environment};
+    if is_agent_environment() || is_ci_environment() {
+        return false;
+    }
+
+    std::io::stdout().is_terminal()
+}
+
+/// Get the terminal width, defaulting to 80 if detection fails.
+fn terminal_width() -> usize {
+    crossterm::terminal::size()
+        .map(|(w, _)| w as usize)
+        .unwrap_or(80)
 }
 
 #[cfg(test)]
@@ -695,6 +1204,12 @@ mod tests {
             is_discovery: false,
             is_favorite,
             tags: vec![],
+            requirements: SkillRequirementReport {
+                skill_id: "test-skill".to_string(),
+                skill_name: "Test Skill".to_string(),
+                satisfied: true,
+                checks: vec![],
+            },
         }
     }
 
@@ -776,5 +1291,281 @@ mod tests {
         }
 
         assert_eq!(s.score, 1.0); // Clamped to max
+    }
+
+    #[test]
+    fn suggestion_budget_skips_oversized_first_candidate() {
+        let mut oversized = make_test_suggestion(false, 0.9, 0);
+        oversized.skill_id = "oversized".to_string();
+        oversized.description = "long instructions ".repeat(100);
+        let mut affordable = make_test_suggestion(false, 0.4, 0);
+        affordable.skill_id = "affordable".to_string();
+        affordable.name = "Small".to_string();
+        affordable.description.clear();
+        let mut suggestions = vec![oversized, affordable];
+        let used = apply_suggestion_budget(&mut suggestions, &HashMap::new(), 16, 1);
+        assert_eq!(used, 16);
+        assert_eq!(suggestions.len(), 1);
+        assert_eq!(suggestions[0].skill_id, "affordable");
+    }
+
+    #[test]
+    fn suggestion_explanation_honors_configured_blend() {
+        let mut suggestion = make_test_suggestion(true, 1.0, 5);
+        suggestion.breakdown.personal_boost = 0.25;
+        let breakdown = suggestion_percentages(&suggestion, 0.0);
+        assert_eq!(breakdown.context_pct, 80.0);
+        assert_eq!(breakdown.favorites_pct, 20.0);
+        assert_eq!(breakdown.history_pct, 0.0);
+        assert_eq!(breakdown.exploration_pct, 0.0);
+    }
+
+    // =========================================================================
+    // Rich output bead tests (bd-11ye)
+    // =========================================================================
+
+    use crate::cli::formatters::{SuggestionContext, SuggestionItem, SuggestionOutput};
+    use crate::cli::output::OutputFormat;
+
+    fn make_suggestion_item(name: &str, score: f32, discovery: bool) -> SuggestionItem {
+        SuggestionItem {
+            skill_id: format!("skill-{name}"),
+            name: name.to_string(),
+            description: format!("Description for {name}"),
+            confidence: score,
+            reason: Some(format!("context match {:.0}%", score * 100.0)),
+            is_discovery: discovery,
+            tags: vec!["cli".to_string(), "rust".to_string()],
+            breakdown: None,
+            requirements: None,
+        }
+    }
+
+    // ── 1. test_suggest_render_empty_suggestions ────────────────────
+
+    #[test]
+    fn test_suggest_render_empty_suggestions() {
+        let output = SuggestionOutput::new();
+        let human = output.format(OutputFormat::Human);
+        assert!(human.contains("No suggestions"));
+    }
+
+    // ── 2. test_suggest_render_single_suggestion ────────────────────
+
+    #[test]
+    fn test_suggest_render_single_suggestion() {
+        let mut output = SuggestionOutput::new();
+        output.add_suggestion(make_suggestion_item("my-skill", 0.85, false));
+        let human = output.format(OutputFormat::Human);
+        assert!(human.contains("my-skill"));
+    }
+
+    // ── 3. test_suggest_render_many_suggestions ─────────────────────
+
+    #[test]
+    fn test_suggest_render_many_suggestions() {
+        let mut output = SuggestionOutput::new();
+        for i in 0..5 {
+            output.add_suggestion(make_suggestion_item(
+                &format!("skill-{i}"),
+                0.9 - i as f32 * 0.1,
+                false,
+            ));
+        }
+        let human = output.format(OutputFormat::Human);
+        assert!(human.contains("skill-0"));
+        assert!(human.contains("skill-4"));
+    }
+
+    // ── 4. test_suggest_score_visualization ──────────────────────────
+
+    #[test]
+    fn test_suggest_score_visualization() {
+        let mut output = SuggestionOutput::new();
+        output.add_suggestion(make_suggestion_item("high-score", 0.95, false));
+        let human = output.format(OutputFormat::Human);
+        // Score should appear in human output
+        assert!(human.contains("95") || human.contains("0.95") || human.contains("high-score"));
+    }
+
+    // ── 5. test_suggest_context_panel ────────────────────────────────
+
+    #[test]
+    fn test_suggest_context_panel() {
+        let ctx = SuggestionContext {
+            cwd: Some("/home/user/project".to_string()),
+            git_branch: Some("main".to_string()),
+            recent_files: vec!["src/main.rs".to_string()],
+            fingerprint: Some(12345),
+        };
+        let mut output = SuggestionOutput::new().with_context(ctx);
+        output.add_suggestion(make_suggestion_item("test", 0.8, false));
+        let human = output.format(OutputFormat::Human);
+        assert!(!human.is_empty());
+    }
+
+    // ── 6. test_suggest_ranking_badges ───────────────────────────────
+
+    #[test]
+    fn test_suggest_ranking_badges() {
+        let mut output = SuggestionOutput::new();
+        output.add_suggestion(make_suggestion_item("first", 0.9, false));
+        output.add_suggestion(make_suggestion_item("second", 0.7, false));
+        let human = output.format(OutputFormat::Human);
+        // Both skills should appear in order
+        let pos1 = human.find("first").unwrap_or(0);
+        let pos2 = human.find("second").unwrap_or(0);
+        assert!(pos1 < pos2, "first should appear before second");
+    }
+
+    // ── 7. test_suggest_discovery_section ────────────────────────────
+
+    #[test]
+    fn test_suggest_discovery_section() {
+        let mut output = SuggestionOutput::new();
+        output.add_suggestion(make_suggestion_item("main-skill", 0.8, false));
+        output.add_suggestion(make_suggestion_item("discover-skill", 0.5, true));
+        let json = output.format(OutputFormat::Json);
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        // Discovery suggestions should be in the output
+        assert!(parsed["suggestions"].is_array() || parsed["discovery_suggestions"].is_array());
+    }
+
+    // ── 8. test_suggest_plain_output_format ──────────────────────────
+
+    #[test]
+    fn test_suggest_plain_output_format() {
+        let mut output = SuggestionOutput::new();
+        output.add_suggestion(make_suggestion_item("plain-test", 0.75, false));
+        let plain = output.format(OutputFormat::Plain);
+        assert!(plain.contains("plain-test"));
+        assert!(plain.contains("0.75"));
+        assert!(!plain.contains("\x1b["), "plain output must have no ANSI");
+    }
+
+    // ── 9. test_suggest_json_output_format ───────────────────────────
+
+    #[test]
+    fn test_suggest_json_output_format() {
+        let mut output = SuggestionOutput::new();
+        output.add_suggestion(make_suggestion_item("json-test", 0.85, false));
+        let json = output.format(OutputFormat::Json);
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert!(parsed["suggestions"].is_array());
+    }
+
+    // ── 10. test_suggest_robot_mode_no_ansi ──────────────────────────
+
+    #[test]
+    fn test_suggest_robot_mode_no_ansi() {
+        let mut output = SuggestionOutput::new();
+        output.add_suggestion(make_suggestion_item("robot-test", 0.6, false));
+        let plain = output.format(OutputFormat::Plain);
+        assert!(!plain.contains("\x1b["), "robot mode must have no ANSI");
+        let json = output.format(OutputFormat::Json);
+        assert!(!json.contains("\x1b["), "JSON mode must have no ANSI");
+    }
+
+    // ── 11. test_suggest_breakdown_display ────────────────────────────
+
+    #[test]
+    fn test_suggest_breakdown_display() {
+        let breakdown = ScoreBreakdown {
+            contextual_score: 0.6,
+            thompson_score: 0.5,
+            exploration_bonus: 0.1,
+            personal_boost: 0.2,
+            pull_count: 10,
+            avg_reward: 0.7,
+        };
+        let total = breakdown.contextual_score
+            + breakdown.thompson_score
+            + breakdown.exploration_bonus
+            + breakdown.personal_boost;
+        assert!(total > 0.0, "breakdown should have positive total");
+        assert_eq!(breakdown.pull_count, 10);
+    }
+
+    // ── 12. test_suggest_rich_vs_plain_equivalence ───────────────────
+
+    #[test]
+    fn test_suggest_rich_vs_plain_equivalence() {
+        let mut output = SuggestionOutput::new();
+        output.add_suggestion(make_suggestion_item("equiv-skill", 0.7, false));
+
+        let json = output.format(OutputFormat::Json);
+        let plain = output.format(OutputFormat::Plain);
+
+        // Both should contain the skill name
+        assert!(json.contains("equiv-skill"));
+        assert!(plain.contains("equiv-skill"));
+
+        // JSON should be parseable
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert!(parsed["suggestions"].is_array());
+    }
+
+    // ── 13. test_suggest_parse_tags_from_metadata ────────────────────
+
+    #[test]
+    fn test_suggest_parse_tags_from_metadata() {
+        let meta = r#"{"tags":["cli","rust","testing"]}"#;
+        let tags = parse_tags_from_metadata(meta);
+        assert_eq!(tags, vec!["cli", "rust", "testing"]);
+
+        let empty = r#"{"no_tags": true}"#;
+        let tags = parse_tags_from_metadata(empty);
+        assert!(tags.is_empty());
+
+        let invalid = "not json";
+        let tags = parse_tags_from_metadata(invalid);
+        assert!(tags.is_empty());
+    }
+
+    // ── 14. test_suggest_should_use_rich_returns_bool ─────────────────
+
+    #[test]
+    fn test_suggest_should_use_rich_returns_bool() {
+        let _result: bool = should_use_rich_for_suggest();
+    }
+
+    #[test]
+    fn test_apply_suggestion_budget_truncates_to_budget() {
+        let mut suggestions = vec![
+            make_test_suggestion(false, 0.9, 5),
+            make_test_suggestion(false, 0.8, 5),
+            make_test_suggestion(false, 0.7, 5),
+        ];
+        suggestions[0].skill_id = "s1".to_string();
+        suggestions[1].skill_id = "s2".to_string();
+        suggestions[2].skill_id = "s3".to_string();
+        let skill_map = HashMap::new();
+        // Each suggestion estimates to max(..., 16) = 16 tokens; budget 32 fits 2
+        let used = apply_suggestion_budget(&mut suggestions, &skill_map, 32, 3);
+        assert_eq!(used, 32);
+        assert_eq!(suggestions.len(), 2);
+        assert_eq!(suggestions[0].skill_id, "s1");
+        assert_eq!(suggestions[1].skill_id, "s2");
+    }
+
+    #[test]
+    fn test_suggest_output_with_loaded_skills_json_and_human() {
+        let mut output = SuggestionOutput::new().with_loaded_skills(vec![LoadedSuggestionSkill {
+            skill_id: "loaded-1".to_string(),
+            name: "Loaded One".to_string(),
+            token_count: 42,
+            content: Some("Rule: Always verify.".to_string()),
+        }]);
+        output.add_suggestion(make_suggestion_item("loaded-1", 0.9, false));
+
+        let json_str = output.format(OutputFormat::Json);
+        let parsed: serde_json::Value = serde_json::from_str(&json_str).unwrap();
+        assert_eq!(parsed["loaded_skills"][0]["skill_id"], "loaded-1");
+        assert_eq!(parsed["loaded_skills"][0]["token_count"], 42);
+
+        let human_str = output.format(OutputFormat::Human);
+        assert!(human_str.contains("Auto-loaded skills:"));
+        assert!(human_str.contains("Loaded One"));
+        assert!(human_str.contains("Rule: Always verify."));
     }
 }

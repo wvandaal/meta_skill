@@ -285,6 +285,113 @@ fn test_index_skill_with_includes() {
 }
 
 #[test]
+fn test_packed_load_keeps_content_from_colliding_markdown_block_ids() {
+    let fixture = TestFixture::new("packed_composition_block_ids");
+    assert_command_success!(fixture.init(), "init");
+    for skill in [
+        error_handling_base(),
+        rust_error_handling(),
+        testing_skill(),
+        logging_skill(),
+        rust_complete(),
+    ] {
+        fixture.add_skill(&skill);
+    }
+    assert_command_success!(fixture.run_ms(&["--robot", "index"]), "index");
+
+    // Each independently parsed Rules section starts with rules-block-1.
+    // Inheritance and includes must not deduplicate those distinct fragments.
+    for _ in 0..2 {
+        let loaded = fixture.run_ms(&[
+            "--robot",
+            "load",
+            "rust-complete",
+            "--pack",
+            "4096",
+            "--max-per-group",
+            "20",
+            "--deps",
+            "off",
+            "--no-track",
+        ]);
+        assert_command_success!(loaded, "pack composed skill, including cached resolution");
+        let payload = loaded.json();
+        let body = payload["data"]["content"].as_str().expect("packed body");
+        for expected in [
+            "Always handle errors explicitly",
+            "Use thiserror for library errors",
+            "Follow Rust idioms and conventions",
+            "Use structured logging",
+            "Write unit tests for happy paths",
+        ] {
+            assert_eq!(
+                body.matches(expected).count(),
+                1,
+                "missing or repeated {expected}: {body}"
+            );
+        }
+        assert!(payload["data"]["token_count"].as_u64().unwrap() <= 4096);
+    }
+}
+
+#[test]
+fn test_packed_load_inherits_parent_includes_and_retains_all_replacement_rules() {
+    let fixture = TestFixture::new("packed_inherited_includes_and_replacement");
+    assert_command_success!(fixture.init(), "init");
+    fixture.add_skill(&TestSkill::with_content(
+        "shared",
+        "---\nid: shared\nname: Shared\ndescription: Shared source\n---\n# Shared\n\n## Rules\n\nINHERITED_SHARED_RULE\n",
+    ));
+    fixture.add_skill(&TestSkill::with_content(
+        "parent",
+        "---\nid: parent\nname: Parent\ndescription: Parent source\nincludes:\n  - skill: shared\n    into: rules\n---\n# Parent\n\n## Rules\n\nPARENT_RULE\n",
+    ));
+    fixture.add_skill(&TestSkill::with_content(
+        "child",
+        "---\nid: child\nname: Child\ndescription: Child source\nextends: parent\n---\n# Child\n\n## Rules\n\nCHILD_FIRST_RULE\n\nCHILD_SECOND_RULE\n",
+    ));
+    assert_command_success!(fixture.run_ms(&["--robot", "index"]), "index");
+    let args = [
+        "--robot",
+        "load",
+        "child",
+        "--pack",
+        "4096",
+        "--max-per-group",
+        "20",
+        "--deps",
+        "off",
+        "--no-track",
+    ];
+    let inherited = fixture.run_ms(&args);
+    assert_command_success!(inherited, "load inherited includes");
+    let inherited_json = inherited.json();
+    let body = inherited_json["data"]["content"].as_str().unwrap();
+    for marker in [
+        "INHERITED_SHARED_RULE",
+        "PARENT_RULE",
+        "CHILD_FIRST_RULE",
+        "CHILD_SECOND_RULE",
+    ] {
+        assert!(body.contains(marker), "missing {marker}: {body}");
+    }
+
+    fixture.add_skill(&TestSkill::with_content(
+        "child",
+        "---\nid: child\nname: Child\ndescription: Child source\nextends: parent\nreplace_rules: true\n---\n# Child\n\n## Rules\n\nCHILD_FIRST_RULE\n\nCHILD_SECOND_RULE\n",
+    ));
+    assert_command_success!(fixture.run_ms(&["--robot", "index", "--force"]), "reindex");
+    let replaced = fixture.run_ms(&args);
+    assert_command_success!(replaced, "load replacement rules");
+    let replaced_json = replaced.json();
+    let body = replaced_json["data"]["content"].as_str().unwrap();
+    assert!(body.contains("CHILD_FIRST_RULE"));
+    assert!(body.contains("CHILD_SECOND_RULE"));
+    assert!(!body.contains("PARENT_RULE"));
+    assert!(!body.contains("INHERITED_SHARED_RULE"));
+}
+
+#[test]
 fn test_deep_inheritance_chain() {
     let mut fixture = TestFixture::new("deep_inheritance_chain");
     let init = fixture.init();
@@ -352,8 +459,8 @@ fn test_search_finds_base_content_in_child() {
     // skill inherits the base content
     let output = fixture.run_ms(&["--robot", "search", "meaningful error messages"]);
     assert_command_success!(output, "search base content");
-    // At minimum, base should be found
     assert_stdout_contains!(output, "error-handling-base");
+    assert_stdout_contains!(output, "rust-error-handling");
 }
 
 #[test]
@@ -401,8 +508,9 @@ fn test_show_extended_skill() {
     // Show the extended skill
     let output = fixture.run_ms(&["--robot", "show", "rust-error-handling"]);
     assert_command_success!(output, "show extended skill");
-    // Should contain the extends field
+    // Should contain both the skill ID and the parent extends field
     assert_stdout_contains!(output, "rust-error-handling");
+    assert_stdout_contains!(output, "error-handling-base");
 }
 
 #[test]
@@ -426,6 +534,9 @@ fn test_show_composite_skill() {
     let output = fixture.run_ms(&["--robot", "show", "rust-complete"]);
     assert_command_success!(output, "show composite skill");
     assert_stdout_contains!(output, "rust-complete");
+    assert_stdout_contains!(output, "rust-error-handling");
+    assert_stdout_contains!(output, "testing-patterns");
+    assert_stdout_contains!(output, "logging-patterns");
 }
 
 #[test]

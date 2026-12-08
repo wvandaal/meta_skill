@@ -55,6 +55,10 @@ pub struct BundleDependency {
     pub version: String,
     #[serde(default)]
     pub optional: bool,
+    /// Where to obtain this bundle when no compatible full installation exists.
+    /// Relative paths are resolved beside the declaring bundle, not the current directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -119,7 +123,11 @@ impl BundleManifest {
                     skill.name
                 )));
             }
-            if skill.path.is_absolute() {
+            // `has_root` in addition to `is_absolute`: on Windows a path like
+            // "/etc/passwd" is rooted but NOT absolute (no drive prefix), yet
+            // it still escapes the bundle root, and a manifest is portable
+            // across platforms — reject it with the same diagnosis everywhere.
+            if skill.path.is_absolute() || skill.path.has_root() {
                 return Err(MsError::ValidationFailed(format!(
                     "skill path must be relative for {}: {}",
                     skill.name,
@@ -163,6 +171,9 @@ impl BundleManifest {
                 )));
             }
             validate_semver_req("dependencies.version", &dep.version)?;
+            if let Some(source) = &dep.source {
+                validate_required("dependencies.source", source)?;
+            }
         }
 
         if let Some(checksum) = self.checksum.as_ref() {
@@ -273,24 +284,28 @@ impl Ed25519Signer {
     /// Load a signer from an OpenSSH private key string.
     pub fn from_openssh_str(pem: &str) -> Result<Self> {
         let (seed, public_key_from_file) = parse_openssh_ed25519_key(pem)?;
-
-        let keypair =
-            ring::signature::Ed25519KeyPair::from_seed_unchecked(&seed).map_err(|_| {
-                MsError::ValidationFailed("invalid Ed25519 seed in SSH key".to_string())
-            })?;
+        let signer = Self::from_seed(&seed).map_err(|_| {
+            MsError::ValidationFailed("invalid Ed25519 seed in SSH key".to_string())
+        })?;
 
         // Verify the public key from the file matches the one derived from the seed.
         // This catches corrupted key files where the public key doesn't match the private key.
-        let derived_public_key = keypair.public_key().as_ref();
-        if derived_public_key != public_key_from_file {
+        if signer.public_key() != public_key_from_file {
             return Err(MsError::ValidationFailed(
                 "SSH key public key doesn't match private key (corrupted key file?)".to_string(),
             ));
         }
 
-        // Generate key_id from public key (hex-encoded first 8 bytes)
-        let key_id = format!("ed25519:{}", hex::encode(&public_key_from_file[..8]));
+        Ok(signer)
+    }
 
+    /// Construct a signer directly from a 32-byte Ed25519 seed.
+    pub fn from_seed(seed: &[u8; 32]) -> Result<Self> {
+        use ring::signature::KeyPair;
+        let keypair = ring::signature::Ed25519KeyPair::from_seed_unchecked(seed)
+            .map_err(|_| MsError::ValidationFailed("invalid Ed25519 seed".to_string()))?;
+        let pub_bytes = keypair.public_key().as_ref();
+        let key_id = format!("ed25519:{}", hex::encode(&pub_bytes[..8]));
         Ok(Self { keypair, key_id })
     }
 
@@ -600,6 +615,28 @@ checksum = "sha256:abc123"
     }
 
     #[test]
+    fn dependency_sources_roundtrip_and_reject_empty_values() {
+        let mut manifest = BundleManifest::from_toml_str(SAMPLE_TOML).unwrap();
+        assert!(manifest.dependencies[0].source.is_none());
+        manifest.dependencies[0].source = Some("../core-utils.msb".into());
+        manifest.validate().unwrap();
+        let toml = manifest.to_toml_string().unwrap();
+        let reparsed = BundleManifest::from_toml_str(&toml).unwrap();
+        assert_eq!(
+            reparsed.dependencies[0].source.as_deref(),
+            Some("../core-utils.msb")
+        );
+        manifest.dependencies[0].source = Some("  ".into());
+        assert!(
+            manifest
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("dependencies.source")
+        );
+    }
+
+    #[test]
     fn yaml_roundtrip_parsing() {
         let manifest = BundleManifest::from_toml_str(SAMPLE_TOML).unwrap();
         let yaml = manifest.to_yaml_string().unwrap();
@@ -634,6 +671,7 @@ checksum = "sha256:abc123"
             id: "bad-dep".to_string(),
             version: "nope".to_string(),
             optional: false,
+            source: None,
         });
         let err = manifest.validate().unwrap_err();
         assert!(err.to_string().contains("dependencies.version"));

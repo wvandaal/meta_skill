@@ -11,9 +11,15 @@
 //! Uses filesystem remotes for network-independent testing.
 
 use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
-use super::fixture::E2EFixture;
+use super::fixture::{CommandOutput, E2EFixture};
 use ms::error::Result;
+use ms::sync::{ConflictStrategy, SyncConfig};
+use serde_json::{Value, json};
 use tempfile::TempDir;
 
 /// Test syncing to a fresh filesystem remote.
@@ -467,7 +473,7 @@ fn test_remote_management() -> Result<()> {
     let output = fixture.run_ms(&["--robot", "remote", "list"]);
     fixture.assert_success(&output, "remote list after remove");
     let list_output = &output.stdout;
-    let json_output = output.json();
+    let _json_output = output.json();
     // After removal, remote should not appear
     println!("[VERIFY] List after removal: {}", list_output);
     fixture.checkpoint("post_verify");
@@ -592,4 +598,1985 @@ fn test_sync_pull_only() -> Result<()> {
     fixture.checkpoint("post_pull");
 
     Ok(())
+}
+
+const SKILL_ALPHA: &str = r#"---
+name: Alpha Notes
+description: Notes kept on both sides of a sync
+tags: [sync]
+---
+
+# Alpha Notes
+
+Alpha content for the deletion tests.
+"#;
+
+const SKILL_BETA: &str = r#"---
+name: Beta Notes
+description: More notes kept on both sides of a sync
+tags: [sync]
+---
+
+# Beta Notes
+
+Beta content for the deletion tests.
+"#;
+
+const SKILL_GAMMA: &str = r#"---
+name: Gamma Notes
+description: Notes that only this machine has
+tags: [sync]
+---
+
+# Gamma Notes
+
+Gamma content for the deletion tests.
+"#;
+
+/// Run `ms` with its sync config inside the fixture, whatever the host sets.
+fn run_in_home(fixture: &mut E2EFixture, args: &[&str], env: &[(&str, &str)]) -> CommandOutput {
+    let config_home = fixture.root.join(".config");
+    let mut vars = vec![("XDG_CONFIG_HOME", config_home.to_str().unwrap())];
+    vars.extend_from_slice(env);
+    fixture.run_ms_with_env(args, &vars)
+}
+
+fn local_spec(fixture: &E2EFixture, id: &str) -> PathBuf {
+    fixture
+        .ms_root
+        .join("archive/skills/by-id")
+        .join(id)
+        .join("skill.spec.json")
+}
+
+fn error_message(output: &CommandOutput) -> String {
+    output.json()["message"]
+        .as_str()
+        .expect("error message")
+        .to_string()
+}
+
+/// A project and a filesystem remote with two skills synced between them.
+struct SyncedPair {
+    fixture: E2EFixture,
+    remote: TempDir,
+}
+
+impl SyncedPair {
+    fn new(scenario: &str) -> Result<Self> {
+        let mut fixture = E2EFixture::new(scenario);
+        let remote = TempDir::new()?;
+        fs::create_dir_all(remote.path().join("skills/by-id"))?;
+
+        let output = fixture.init();
+        fixture.assert_success(&output, "init");
+        fixture.create_skill("alpha-notes", SKILL_ALPHA)?;
+        fixture.create_skill("beta-notes", SKILL_BETA)?;
+        let output = fixture.run_ms(&["--robot", "index"]);
+        fixture.assert_success(&output, "index");
+
+        let mut pair = Self { fixture, remote };
+        let url = pair.remote.path().to_str().unwrap().to_string();
+        let output = run_in_home(
+            &mut pair.fixture,
+            &[
+                "--robot",
+                "remote",
+                "add",
+                "shared",
+                &url,
+                "--remote-type",
+                "filesystem",
+            ],
+            &[],
+        );
+        pair.fixture.assert_success(&output, "remote add");
+
+        let output = pair.sync(&[]);
+        pair.fixture.assert_success(&output, "first sync");
+        for id in ["alpha-notes", "beta-notes"] {
+            assert!(
+                pair.remote_spec(id).exists(),
+                "{id} should reach the remote"
+            );
+        }
+        Ok(pair)
+    }
+
+    fn sync(&mut self, flags: &[&str]) -> CommandOutput {
+        let mut args = vec!["--robot", "sync", "shared"];
+        args.extend_from_slice(flags);
+        run_in_home(&mut self.fixture, &args, &[])
+    }
+
+    fn local_spec(&self, id: &str) -> PathBuf {
+        local_spec(&self.fixture, id)
+    }
+
+    fn remote_spec(&self, id: &str) -> PathBuf {
+        self.remote
+            .path()
+            .join("skills/by-id")
+            .join(id)
+            .join("skill.spec.json")
+    }
+
+    fn sync_config_path(&self) -> PathBuf {
+        let base = if cfg!(target_os = "macos") {
+            "Library/Application Support"
+        } else {
+            ".config"
+        };
+        self.fixture.root.join(base).join("ms/sync.toml")
+    }
+}
+
+fn publish_search_skill(pair: &SyncedPair, marker: &str) -> Result<()> {
+    let spec = ms::core::spec_lens::parse_markdown(&format!(
+        "---\nid: remote-search\nname: Remote Search\ndescription: Portable search instructions\n---\n\n## Rules\n\n- Follow the {marker} procedure.\n"
+    ))?;
+    let archive = ms::storage::GitArchive::open(pair.remote.path())?;
+    archive.write_skill_packages(&[(&spec, None, None)])?;
+    Ok(())
+}
+
+fn search_ids(fixture: &mut E2EFixture, query: &str) -> Vec<String> {
+    let output = fixture.run_ms(&["--robot", "search", query, "--search-type", "bm25"]);
+    fixture.assert_success(&output, "search synchronized content");
+    output.json()["results"]
+        .as_array()
+        .expect("search results")
+        .iter()
+        .map(|result| result["id"].as_str().expect("skill ID").to_string())
+        .collect()
+}
+
+#[test]
+fn test_sync_refreshes_search_and_vectors_for_pulls_updates_and_deletions() -> Result<()> {
+    // An already-populated Tantivy index is essential: an empty index can
+    // fall back to SQLite and hide missing search updates after a pull.
+    let mut pair = SyncedPair::new("sync_search_refresh")?;
+    publish_search_skill(&pair, "quasarcanary")?;
+
+    let preview = pair.sync(&["--pull-only", "--dry-run"]);
+    pair.fixture
+        .assert_success(&preview, "preview remote addition");
+    assert!(search_ids(&mut pair.fixture, "quasarcanary").is_empty());
+    assert!(
+        ms::storage::Database::open_readonly(pair.fixture.ms_root.join("ms.db"))?
+            .get_skill("remote-search")?
+            .is_none()
+    );
+
+    let output = pair.sync(&["--pull-only"]);
+    pair.fixture
+        .assert_success(&output, "pull searchable skill");
+    assert_eq!(
+        search_ids(&mut pair.fixture, "quasarcanary"),
+        ["remote-search"]
+    );
+    let original = ms::storage::Database::open_readonly(pair.fixture.ms_root.join("ms.db"))?
+        .get_embedding("remote-search")?
+        .expect("pulled skill embedding");
+    assert!(
+        ms::sync::SyncState::load(&pair.fixture.ms_root)?
+            .pending_search_updates
+            .is_empty()
+    );
+
+    publish_search_skill(&pair, "nebulaafter")?;
+    let output = pair.sync(&["--pull-only"]);
+    pair.fixture
+        .assert_success(&output, "pull changed search content");
+    assert!(search_ids(&mut pair.fixture, "quasarcanary").is_empty());
+    assert_eq!(
+        search_ids(&mut pair.fixture, "nebulaafter"),
+        ["remote-search"]
+    );
+    let updated = ms::storage::Database::open_readonly(pair.fixture.ms_root.join("ms.db"))?
+        .get_embedding("remote-search")?
+        .expect("updated skill embedding");
+    assert_ne!(original.content_hash, updated.content_hash);
+    assert_ne!(original.embedding, updated.embedding);
+
+    ms::storage::GitArchive::open(pair.remote.path())?.delete_skill("remote-search")?;
+    let output = pair.sync(&["--pull-only"]);
+    pair.fixture.assert_success(&output, "pull skill tombstone");
+    assert!(search_ids(&mut pair.fixture, "nebulaafter").is_empty());
+    let db = ms::storage::Database::open_readonly(pair.fixture.ms_root.join("ms.db"))?;
+    assert!(db.get_skill("remote-search")?.is_none());
+    assert!(db.get_embedding("remote-search")?.is_none());
+    // Inspect Tantivy itself too: the CLI could hide an obsolete hit merely
+    // because the corresponding SQLite record no longer exists.
+    let index = ms::search::SearchIndex::open_readonly(pair.fixture.ms_root.join("index"))?;
+    assert!(index.search("nebulaafter", 10)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn test_sync_retries_pending_search_refresh_without_another_remote_change() -> Result<()> {
+    let mut pair = SyncedPair::new("sync_search_retry")?;
+    publish_search_skill(&pair, "retrycanary")?;
+    let output = pair.sync(&["--pull-only"]);
+    pair.fixture.assert_success(&output, "initial pull");
+
+    // Recreate the durable state left by a committed pull whose derived index
+    // refresh was interrupted. The remote already agrees with local storage.
+    {
+        let index = ms::search::SearchIndex::open(pair.fixture.ms_root.join("index"))?;
+        index.delete_skill("remote-search")?;
+        index.commit()?;
+    }
+    let mut state = ms::sync::SyncState::load(&pair.fixture.ms_root)?;
+    state.pending_search_updates.push("remote-search".into());
+    state.save(&pair.fixture.ms_root)?;
+    assert!(search_ids(&mut pair.fixture, "retrycanary").is_empty());
+
+    let preview = pair.sync(&["--pull-only", "--dry-run"]);
+    pair.fixture
+        .assert_success(&preview, "preview pending repair");
+    assert!(search_ids(&mut pair.fixture, "retrycanary").is_empty());
+    assert_eq!(
+        ms::sync::SyncState::load(&pair.fixture.ms_root)?.pending_search_updates,
+        ["remote-search"]
+    );
+
+    let output = pair.sync(&["--pull-only"]);
+    pair.fixture.assert_success(&output, "retry pending repair");
+    assert!(
+        output.json()["reports"][0]["pulled"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        search_ids(&mut pair.fixture, "retrycanary"),
+        ["remote-search"]
+    );
+    assert!(
+        ms::sync::SyncState::load(&pair.fixture.ms_root)?
+            .pending_search_updates
+            .is_empty()
+    );
+    Ok(())
+}
+
+fn assert_search_ids(fixture: &mut E2EFixture, query: &str, expected: &[&str]) {
+    let output = fixture.run_ms(&["--robot", "search", query, "--search-type", "bm25"]);
+    fixture.assert_success(&output, "search synchronized content");
+    let payload = output.json();
+    let mut ids: Vec<_> = payload["results"]
+        .as_array()
+        .expect("search results")
+        .iter()
+        .map(|result| result["id"].as_str().expect("skill id"))
+        .collect();
+    ids.sort_unstable();
+    let mut expected = expected.to_vec();
+    expected.sort_unstable();
+    assert_eq!(ids, expected, "query {query}: {}", output.stdout);
+}
+
+#[test]
+fn test_sync_retires_unresolved_child_search_and_retries_after_parent_restoration() -> Result<()> {
+    let mut pair = SyncedPair::new("sync_unresolved_child_search_retry")?;
+    let remote = ms::storage::GitArchive::open(pair.remote.path())?;
+    let parent_markdown = "---\nid: remote-parent\nname: Remote Parent\ndescription: Shared synchronization guidance\n---\n\n## Rules\n\n- Follow orphanedcanary before making changes.\n";
+    let parent = ms::core::spec_lens::parse_markdown(parent_markdown)?;
+    let mut child = ms::core::SkillSpec::new("remote-derived", "Remote Derived");
+    child.metadata.description = "Inherited synchronization guidance".into();
+    child.extends = Some("remote-parent".into());
+    remote.write_skill_packages(&[(&parent, None, None), (&child, None, None)])?;
+
+    let output = pair.sync(&["--pull-only"]);
+    pair.fixture
+        .assert_success(&output, "pull parent and derived child");
+    assert_search_ids(
+        &mut pair.fixture,
+        "orphanedcanary",
+        &["remote-parent", "remote-derived"],
+    );
+    let child_spec = fs::read(pair.local_spec("remote-derived"))?;
+    let original_embedding =
+        ms::storage::Database::open_readonly(pair.fixture.ms_root.join("ms.db"))?
+            .get_embedding("remote-derived")?
+            .expect("initial inherited embedding");
+
+    remote.delete_skill("remote-parent")?;
+    let output = pair.sync(&["--pull-only"]);
+    assert!(
+        !output.success,
+        "an unresolved child must make the refresh incomplete"
+    );
+    let message = error_message(&output);
+    assert!(message.contains("search refresh is pending"), "{message}");
+    assert!(message.contains("remote-derived"), "{message}");
+    assert!(message.contains("remote-parent"), "{message}");
+    assert_eq!(fs::read(pair.local_spec("remote-derived"))?, child_spec);
+    {
+        let db = ms::storage::Database::open_readonly(pair.fixture.ms_root.join("ms.db"))?;
+        assert!(db.get_skill("remote-parent")?.is_none());
+        assert!(db.get_skill("remote-derived")?.is_some());
+        assert!(db.get_embedding("remote-parent")?.is_none());
+        assert!(
+            db.get_embedding("remote-derived")?.is_none(),
+            "an unresolved child must not retain its obsolete inherited vector"
+        );
+        // Inspect Tantivy itself: a CLI filter could conceal an obsolete hit.
+        let index = ms::search::SearchIndex::open_readonly(pair.fixture.ms_root.join("index"))?;
+        assert!(
+            index.search("orphanedcanary", 10)?.is_empty(),
+            "failed resolution must still retire the old inherited document"
+        );
+    }
+    let pending = ms::sync::SyncState::load(&pair.fixture.ms_root)?.pending_search_updates;
+    assert!(
+        pending.iter().any(|id| id == "remote-parent"),
+        "the committed deletion must remain durably queued after refresh failure: {pending:?}"
+    );
+
+    // Only the parent changes remotely. The already-synced child's unchanged
+    // package must be resolved again when the pending refresh is retried.
+    let restored = ms::core::spec_lens::parse_markdown(
+        &parent_markdown.replace("orphanedcanary", "restoredcanary"),
+    )?;
+    remote.write_skill(&restored)?;
+    let output = pair.sync(&["--pull-only"]);
+    pair.fixture
+        .assert_success(&output, "restore parent and retry child refresh");
+    let payload = output.json();
+    let pulled = payload["reports"][0]["pulled"]
+        .as_array()
+        .expect("pulled skills");
+    assert!(pulled.iter().any(|id| id == "remote-parent"));
+    assert!(!pulled.iter().any(|id| id == "remote-derived"));
+    assert_eq!(fs::read(pair.local_spec("remote-derived"))?, child_spec);
+    assert_search_ids(&mut pair.fixture, "orphanedcanary", &[]);
+    assert_search_ids(
+        &mut pair.fixture,
+        "restoredcanary",
+        &["remote-parent", "remote-derived"],
+    );
+    {
+        let db = ms::storage::Database::open_readonly(pair.fixture.ms_root.join("ms.db"))?;
+        assert!(db.get_embedding("remote-parent")?.is_some());
+        let restored_embedding = db
+            .get_embedding("remote-derived")?
+            .expect("repaired child vector");
+        assert_ne!(
+            restored_embedding.content_hash,
+            original_embedding.content_hash
+        );
+        assert_ne!(restored_embedding.embedding, original_embedding.embedding);
+    }
+    assert!(
+        ms::sync::SyncState::load(&pair.fixture.ms_root)?
+            .pending_search_updates
+            .is_empty(),
+        "successful repair must acknowledge the pending search refresh"
+    );
+    Ok(())
+}
+
+#[test]
+fn test_sync_refreshes_search_and_embeddings_from_committed_skills() -> Result<()> {
+    let mut pair = SyncedPair::new("sync_search_visibility")?;
+    let remote = ms::storage::GitArchive::open(pair.remote.path())?;
+    let gamma_markdown = SKILL_GAMMA.replace(
+        "Gamma content for the deletion tests.",
+        "quartzcanary technique for synchronized workflows.",
+    );
+    let gamma = ms::core::spec_lens::parse_markdown(&gamma_markdown)?;
+    remote.write_skill(&gamma)?;
+    let mut child = ms::core::SkillSpec::new("derived-notes", "Derived Notes");
+    child.metadata.description = "Inherited synchronization techniques".to_string();
+    child.extends = Some("gamma-notes".to_string());
+    remote.write_skill(&child)?;
+    let mut alpha = remote.read_skill("alpha-notes")?;
+    alpha.metadata.description = "northquartz remote-only revision".to_string();
+    remote.write_skill(&alpha)?;
+
+    let preview = pair.sync(&["--pull-only", "--dry-run"]);
+    pair.fixture.assert_success(&preview, "preview pull");
+    assert!(preview.json().get("search_index").is_none());
+    assert!(!pair.local_spec("gamma-notes").exists());
+    assert_search_ids(&mut pair.fixture, "quartzcanary", &[]);
+
+    let output = pair.sync(&["--pull-only"]);
+    pair.fixture
+        .assert_success(&output, "pull searchable skills");
+    assert_eq!(output.json()["search_index"]["indexed"], 4);
+    assert_search_ids(
+        &mut pair.fixture,
+        "quartzcanary",
+        &["gamma-notes", "derived-notes"],
+    );
+    assert_search_ids(&mut pair.fixture, "northquartz", &["alpha-notes"]);
+    // The original source is intentionally unchanged. Refreshing search must
+    // not import it over the revision just pulled from another machine.
+    assert_eq!(
+        fs::read_to_string(pair.fixture.skills_dirs["project"].join("alpha-notes/SKILL.md"))?,
+        SKILL_ALPHA
+    );
+    let child_spec = fs::read(pair.local_spec("derived-notes"))?;
+    let old_embedding = {
+        let db = ms::storage::Database::open_readonly(pair.fixture.ms_root.join("ms.db"))?;
+        db.get_embedding("derived-notes")?
+            .expect("inherited embedding")
+    };
+
+    let updated = ms::core::spec_lens::parse_markdown(
+        &gamma_markdown.replace("quartzcanary", "nebulariver"),
+    )?;
+    remote.write_skill(&updated)?;
+    let output = pair.sync(&["--pull-only"]);
+    pair.fixture.assert_success(&output, "pull changed parent");
+    assert_eq!(fs::read(pair.local_spec("derived-notes"))?, child_spec);
+    assert_search_ids(&mut pair.fixture, "quartzcanary", &[]);
+    assert_search_ids(
+        &mut pair.fixture,
+        "nebulariver",
+        &["gamma-notes", "derived-notes"],
+    );
+    {
+        let db = ms::storage::Database::open_readonly(pair.fixture.ms_root.join("ms.db"))?;
+        let embedding = db
+            .get_embedding("derived-notes")?
+            .expect("updated inherited embedding");
+        assert_ne!(embedding.content_hash, old_embedding.content_hash);
+        assert_ne!(embedding.embedding, old_embedding.embedding);
+    }
+
+    remote.delete_skill("beta-notes")?;
+    let output = pair.sync(&["--pull-only"]);
+    pair.fixture.assert_success(&output, "pull deletion");
+    {
+        // Inspect Tantivy directly: filtering a stale hit out using SQLite
+        // would hide the defect while it still consumed the result budget.
+        let index = ms::search::Bm25Index::open_readonly(pair.fixture.ms_root.join("index"))?;
+        assert_eq!(index.num_docs(), 3);
+        assert!(index.search("Beta", 10)?.is_empty());
+    }
+
+    // Simulate losing derived search data after the sync state was saved.
+    // A no-op retry must repair it without needing another remote change.
+    {
+        let index = ms::search::Bm25Index::open(pair.fixture.ms_root.join("index"))?;
+        index.clear()?;
+    }
+    let output = pair.sync(&["--pull-only"]);
+    pair.fixture
+        .assert_success(&output, "repair search on no-op sync");
+    assert_eq!(output.json()["reports"][0]["pulled"], json!([]));
+    let index = ms::search::Bm25Index::open_readonly(pair.fixture.ms_root.join("index"))?;
+    assert_eq!(index.num_docs(), 3);
+    assert_eq!(index.search("nebulariver", 10)?.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn test_sync_refuses_pull_before_mutation_when_search_writer_is_busy() -> Result<()> {
+    let mut pair = SyncedPair::new("sync_search_writer_guard")?;
+    let remote = ms::storage::GitArchive::open(pair.remote.path())?;
+    remote.write_skill(&ms::core::spec_lens::parse_markdown(SKILL_GAMMA)?)?;
+    let writer = ms::search::Bm25Index::open(pair.fixture.ms_root.join("index"))?;
+    let output = pair.sync(&["--pull-only"]);
+    assert!(!output.success, "{}", output.stdout);
+    assert!(error_message(&output).contains("Cannot write to the search index"));
+    assert!(!pair.local_spec("gamma-notes").exists());
+    drop(writer);
+    let output = pair.sync(&["--pull-only"]);
+    pair.fixture
+        .assert_success(&output, "retry pull after writer releases");
+    assert_search_ids(&mut pair.fixture, "Gamma", &["gamma-notes"]);
+    Ok(())
+}
+
+fn assert_held(output: &CommandOutput, deletion: &str, unreadable: &str) {
+    assert!(!output.success, "the sync must fail: {}", output.stdout);
+    let message = error_message(output);
+    assert!(
+        message.contains("held back 1 deletion(s)")
+            && message.contains(deletion)
+            && message.contains(&format!("Failed to read skill {unreadable}")),
+        "the failure must name what was held and why: {message}"
+    );
+}
+
+#[test]
+fn test_sync_keeps_the_local_copy_when_the_remote_copy_cannot_be_read() -> Result<()> {
+    let mut pair = SyncedPair::new("sync_hold_local_copy")?;
+    let remote_spec = pair.remote_spec("alpha-notes");
+    let good = fs::read(&remote_spec)?;
+    fs::write(&remote_spec, "{ not json")?;
+
+    let output = pair.sync(&[]);
+    assert!(
+        pair.local_spec("alpha-notes").exists(),
+        "an unreadable remote copy must not delete the local one"
+    );
+    assert_held(&output, "alpha-notes (local copy)", "alpha-notes");
+
+    fs::write(&remote_spec, good)?;
+    let output = pair.sync(&[]);
+    pair.fixture
+        .assert_success(&output, "sync after the repair");
+    assert!(pair.local_spec("alpha-notes").exists());
+    assert_eq!(output.json()["reports"][0]["held_deletions"], json!([]));
+    Ok(())
+}
+
+#[test]
+fn test_sync_complete_package_loads_on_another_machine() -> Result<()> {
+    let mut pair = SyncedPair::new("sync_complete_package_producer")?;
+    let source = pair.fixture.skills_dirs["project"].join("alpha-notes");
+    fs::create_dir_all(source.join("scripts"))?;
+    fs::create_dir_all(source.join("references"))?;
+    fs::create_dir_all(source.join("assets"))?;
+    fs::write(source.join("scripts/run.sh"), "echo portable-alpha\n")?;
+    fs::write(
+        source.join("references/guide.md"),
+        "Captured alpha reference\n",
+    )?;
+    fs::write(source.join("assets/sample.bin"), [0, 255, 128, 1])?;
+    let output = pair.fixture.run_ms(&["--robot", "index"]);
+    pair.fixture
+        .assert_success(&output, "capture source companions");
+    let output = pair.sync(&["--push-only"]);
+    pair.fixture
+        .assert_success(&output, "push complete package");
+    assert_eq!(
+        output.json()["reports"][0]["pushed"],
+        json!(["alpha-notes"])
+    );
+
+    let mut consumer = E2EFixture::new("sync_complete_package_consumer");
+    let output = consumer.init();
+    consumer.assert_success(&output, "initialize second machine");
+    let url = pair.remote.path().to_string_lossy().to_string();
+    let output = run_in_home(
+        &mut consumer,
+        &[
+            "--robot",
+            "remote",
+            "add",
+            "shared",
+            &url,
+            "--remote-type",
+            "filesystem",
+        ],
+        &[],
+    );
+    consumer.assert_success(&output, "configure shared remote");
+    let output = run_in_home(
+        &mut consumer,
+        &["--robot", "sync", "shared", "--pull-only"],
+        &[],
+    );
+    consumer.assert_success(&output, "pull complete package");
+    let output = consumer.run_ms(&["--robot", "load", "alpha-notes", "--complete", "--no-track"]);
+    consumer.assert_success(&output, "load complete package on second machine");
+    let payload = output.json();
+    let files = payload["data"]["assets"]["files"]
+        .as_array()
+        .expect("captured companions");
+    assert_eq!(files.len(), 3);
+    assert!(
+        files
+            .iter()
+            .any(|file| file["path"] == "scripts/run.sh"
+                && file["content"] == "echo portable-alpha\n")
+    );
+    assert!(
+        files
+            .iter()
+            .any(|file| file["path"] == "references/guide.md"
+                && file["content"] == "Captured alpha reference\n")
+    );
+    assert!(files.iter().any(|file| file["path"] == "assets/sample.bin"
+        && file["encoding"] == "base64"
+        && file["content"] == "AP+AAQ=="));
+
+    let spec_before = fs::read(pair.local_spec("alpha-notes"))?;
+    fs::write(
+        source.join("scripts/run.sh"),
+        "echo portable-alpha-updated\n",
+    )?;
+    let output = pair.fixture.run_ms(&["--robot", "index"]);
+    pair.fixture
+        .assert_success(&output, "capture changed companion");
+    assert_eq!(fs::read(pair.local_spec("alpha-notes"))?, spec_before);
+    let output = pair.sync(&["--push-only"]);
+    pair.fixture
+        .assert_success(&output, "push companion-only update");
+    let output = run_in_home(
+        &mut consumer,
+        &["--robot", "sync", "shared", "--pull-only"],
+        &[],
+    );
+    consumer.assert_success(&output, "pull companion-only update");
+    assert_eq!(
+        output.json()["reports"][0]["pulled"],
+        json!(["alpha-notes"])
+    );
+    let output = consumer.run_ms(&["--robot", "load", "alpha-notes", "--complete", "--no-track"]);
+    consumer.assert_success(&output, "load updated companion");
+    assert!(
+        output.json()["data"]["assets"]["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|file| {
+                file["path"] == "scripts/run.sh"
+                    && file["content"] == "echo portable-alpha-updated\n"
+            })
+    );
+    Ok(())
+}
+
+#[test]
+fn test_sync_keeps_the_remote_copy_when_the_local_copy_cannot_be_read() -> Result<()> {
+    let mut pair = SyncedPair::new("sync_hold_remote_copy")?;
+    let spec = pair.local_spec("alpha-notes");
+    let good = fs::read(&spec)?;
+    fs::write(&spec, "{ not json")?;
+
+    let output = pair.sync(&[]);
+    assert!(
+        pair.remote_spec("alpha-notes").exists(),
+        "an unreadable local copy must not delete the remote one"
+    );
+    assert_held(&output, "alpha-notes (remote copy)", "alpha-notes");
+
+    fs::write(&spec, good)?;
+    let output = pair.sync(&[]);
+    pair.fixture
+        .assert_success(&output, "sync after the repair");
+    assert!(pair.remote_spec("alpha-notes").exists());
+    Ok(())
+}
+
+#[test]
+fn test_sync_force_does_not_delete_through_a_read_error() -> Result<()> {
+    let mut pair = SyncedPair::new("sync_hold_force")?;
+    fs::write(pair.remote_spec("alpha-notes"), "{ not json")?;
+
+    let output = pair.sync(&["--force"]);
+    assert!(
+        pair.local_spec("alpha-notes").exists(),
+        "--force must not delete through a read error"
+    );
+    assert_held(&output, "alpha-notes (local copy)", "alpha-notes");
+    Ok(())
+}
+
+#[test]
+fn test_sync_force_holds_a_conflict_that_would_delete() -> Result<()> {
+    let mut pair = SyncedPair::new("sync_hold_conflict")?;
+
+    // The local edit turns the missing remote copy into a conflict, and this strategy
+    // resolves that conflict by deleting the local copy.
+    let path = pair.sync_config_path();
+    let mut config = SyncConfig::load_from(&path)?;
+    config
+        .conflict_strategies
+        .insert("alpha-notes".to_string(), ConflictStrategy::PreferRemote);
+    config.save_to(&path)?;
+
+    let spec_path = pair.local_spec("alpha-notes");
+    let mut spec: Value = serde_json::from_str(&fs::read_to_string(&spec_path)?)?;
+    spec["metadata"]["description"] = json!("Edited on this machine");
+    // Publish the local edit: sync transfers coherent committed packages.
+    let local = ms::storage::GitArchive::open(pair.fixture.ms_root.join("archive"))?;
+    local.write_skill(&serde_json::from_value(spec)?)?;
+    fs::write(pair.remote_spec("alpha-notes"), "{ not json")?;
+
+    let output = pair.sync(&["--force"]);
+    assert!(
+        spec_path.exists(),
+        "a forced conflict must not delete through a read error"
+    );
+    assert_held(&output, "alpha-notes (local copy)", "alpha-notes");
+    Ok(())
+}
+
+/// Remove every skill directory on one side, leaving a valid and empty archive.
+fn empty_archive(by_id: &Path) -> Result<()> {
+    for entry in fs::read_dir(by_id)? {
+        fs::remove_dir_all(entry?.path())?;
+    }
+    Ok(())
+}
+
+#[test]
+fn test_sync_refuses_to_delete_local_skills_for_an_empty_remote() -> Result<()> {
+    let mut pair = SyncedPair::new("sync_refuse_empty_remote")?;
+    empty_archive(&pair.remote.path().join("skills/by-id"))?;
+    let local = [
+        pair.local_spec("alpha-notes"),
+        pair.local_spec("beta-notes"),
+    ];
+
+    for flags in [&[][..], &["--dry-run"][..]] {
+        let output = pair.sync(flags);
+        assert!(
+            local.iter().all(|spec| spec.exists()),
+            "an empty remote must not delete local skills ({flags:?})"
+        );
+        assert!(!output.success, "the sync must fail: {}", output.stdout);
+        let message = error_message(&output);
+        assert!(
+            message.contains("would delete 2 local skill(s)") && message.contains("--force"),
+            "the refusal must count the skills and name --force: {message}"
+        );
+    }
+
+    let output = pair.sync(&["--push-only"]);
+    pair.fixture
+        .assert_success(&output, "a push cannot delete local skills");
+    assert!(local.iter().all(|spec| spec.exists()));
+
+    let output = pair.sync(&["--force"]);
+    pair.fixture.assert_success(&output, "forced sync");
+    assert!(
+        !local.iter().any(|spec| spec.exists()),
+        "--force goes ahead with the deletions"
+    );
+    Ok(())
+}
+
+#[test]
+fn test_sync_refuses_to_delete_remote_skills_for_an_empty_archive() -> Result<()> {
+    let mut pair = SyncedPair::new("sync_refuse_empty_archive")?;
+    empty_archive(&pair.fixture.ms_root.join("archive/skills/by-id"))?;
+    let remote = [
+        pair.remote_spec("alpha-notes"),
+        pair.remote_spec("beta-notes"),
+    ];
+
+    for flags in [&[][..], &["--dry-run"][..]] {
+        let output = pair.sync(flags);
+        assert!(
+            remote.iter().all(|spec| spec.exists()),
+            "an empty archive must not delete remote skills ({flags:?})"
+        );
+        assert!(!output.success, "the sync must fail: {}", output.stdout);
+        let message = error_message(&output);
+        assert!(
+            message.contains("would delete 2 skill(s) from remote shared")
+                && message.contains("--force"),
+            "the refusal must count the skills and name --force: {message}"
+        );
+    }
+
+    let output = pair.sync(&["--pull-only"]);
+    pair.fixture
+        .assert_success(&output, "a pull cannot delete remote skills");
+    assert!(remote.iter().all(|spec| spec.exists()));
+
+    let output = pair.sync(&["--force"]);
+    pair.fixture.assert_success(&output, "forced sync");
+    assert!(
+        !remote.iter().any(|spec| spec.exists()),
+        "--force goes ahead with the deletions"
+    );
+    Ok(())
+}
+
+#[test]
+fn test_sync_still_propagates_a_deletion_that_leaves_skills_behind() -> Result<()> {
+    let mut pair = SyncedPair::new("sync_single_deletion")?;
+    fs::remove_dir_all(pair.remote.path().join("skills/by-id/alpha-notes"))?;
+
+    let output = pair.sync(&[]);
+    pair.fixture.assert_success(&output, "sync");
+    assert!(!pair.local_spec("alpha-notes").exists());
+    assert!(pair.local_spec("beta-notes").exists());
+    assert_eq!(
+        output.json()["reports"][0]["pulled"],
+        json!(["alpha-notes (deleted)"])
+    );
+    assert!(
+        output.json().get("auto_reindex").is_none(),
+        "non-RU filesystem sync must not trigger RU auto_reindex: {}",
+        output.stdout
+    );
+    Ok(())
+}
+
+#[test]
+fn test_disabled_skill_sync_skips_fresh_search_refresh_but_repairs_pending_work() -> Result<()> {
+    let mut pair = SyncedPair::new("sync_disabled_search_repair")?;
+    let config_path = pair.sync_config_path();
+    let mut config = SyncConfig::load_from(&config_path)?;
+    config.sync.sync_skills = false;
+    config.save_to(&config_path)?;
+
+    let output = pair.sync(&[]);
+    pair.fixture.assert_success(&output, "disabled sync");
+    assert_eq!(
+        output.json()["reports"][0]["skipped_reason"],
+        "sync.sync_skills is disabled"
+    );
+    assert!(output.json().get("search_index").is_none());
+
+    // Disabling new transport must not strand repair work from an earlier pull.
+    let mut state = ms::sync::SyncState::load(&pair.fixture.ms_root)?;
+    state.pending_search_updates.push("alpha-notes".to_string());
+    state.save(&pair.fixture.ms_root)?;
+    let output = pair.sync(&[]);
+    pair.fixture
+        .assert_success(&output, "repair while sync is disabled");
+    assert_eq!(output.json()["search_index"]["refreshed"], true);
+    assert!(
+        ms::sync::SyncState::load(&pair.fixture.ms_root)?
+            .pending_search_updates
+            .is_empty()
+    );
+    Ok(())
+}
+
+#[test]
+fn test_sync_keeps_a_skill_it_cannot_tombstone() -> Result<()> {
+    let mut pair = SyncedPair::new("sync_no_tombstone")?;
+    fs::remove_dir_all(pair.remote.path().join("skills/by-id/alpha-notes"))?;
+    let tombstones = pair.fixture.ms_root.join("tombstones");
+    if tombstones.exists() {
+        fs::rename(&tombstones, tombstones.with_extension("moved"))?;
+    }
+    fs::write(&tombstones, "a file where the directory goes")?;
+
+    let output = pair.sync(&[]);
+    assert!(
+        pair.local_spec("alpha-notes").exists(),
+        "a skill must not go without its tombstone"
+    );
+    assert!(!output.success, "the sync must fail: {}", output.stdout);
+    let message = error_message(&output);
+    assert!(
+        message.contains("alpha-notes was not deleted") && message.contains("tombstone"),
+        "{message}"
+    );
+    Ok(())
+}
+
+/// A local JFP Cloud service that accepts every push and records each pushed item.
+struct JfpService {
+    port: u16,
+    pushed: Arc<Mutex<Vec<Value>>>,
+}
+
+impl JfpService {
+    fn start() -> Self {
+        Self::with_changes(json!({
+            "serverTime": "2026-10-31T00:00:00Z",
+            "hasMore": false,
+            "skills": [],
+        }))
+    }
+
+    fn with_changes(changes: Value) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind JFP service");
+        let port = listener.local_addr().expect("service address").port();
+        let pushed = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&pushed);
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                answer_jfp_request(stream, &log, &changes);
+            }
+        });
+        Self { port, pushed }
+    }
+
+    fn deleted(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self
+            .pushed
+            .lock()
+            .expect("push log")
+            .iter()
+            .filter(|item| item["deleted"] == json!(true))
+            .map(|item| item["msSkillId"].as_str().expect("id").to_string())
+            .collect();
+        ids.sort();
+        ids
+    }
+}
+
+fn answer_jfp_request(mut stream: TcpStream, log: &Mutex<Vec<Value>>, changes: &Value) {
+    let mut reader = BufReader::new(stream.try_clone().expect("clone service stream"));
+    let mut request_line = String::new();
+    reader.read_line(&mut request_line).expect("request line");
+    let path = request_line
+        .split_whitespace()
+        .nth(1)
+        .unwrap_or_default()
+        .to_string();
+    let mut length = 0;
+    loop {
+        let mut header = String::new();
+        reader.read_line(&mut header).expect("header");
+        if header.trim().is_empty() {
+            break;
+        }
+        if let Some((name, value)) = header.split_once(':') {
+            if name.eq_ignore_ascii_case("content-length") {
+                length = value.trim().parse().expect("content length");
+            }
+        }
+    }
+    let mut body = vec![0; length];
+    reader.read_exact(&mut body).expect("request body");
+    let request: Value = serde_json::from_slice(&body).expect("request JSON");
+
+    let now = "2026-10-31T00:00:00Z";
+    let response = match path.as_str() {
+        "/handshake" => json!({
+            "serverTime": now,
+            "minProtocolVersion": "1.0",
+            "protocolVersion": "1.0",
+            "capabilities": {},
+            "device": request["device"],
+        }),
+        "/changes" => changes.clone(),
+        "/push" => {
+            let items = request["items"].as_array().expect("push items");
+            log.lock().expect("push log").extend(items.iter().cloned());
+            let results: Vec<Value> = items
+                .iter()
+                .map(|item| json!({ "msSkillId": item["msSkillId"], "status": "applied" }))
+                .collect();
+            json!({ "serverTime": now, "results": results })
+        }
+        other => panic!("unexpected request: {other}"),
+    }
+    .to_string();
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+         Connection: close\r\n\r\n{response}",
+        response.len()
+    )
+    .expect("response");
+}
+
+/// A project with a JFP Cloud remote that remembers two skills this archive no longer has.
+fn jfp_fixture(scenario: &str) -> Result<(E2EFixture, JfpService)> {
+    jfp_fixture_with_service(scenario, JfpService::start())
+}
+
+fn jfp_fixture_with_service(
+    scenario: &str,
+    service: JfpService,
+) -> Result<(E2EFixture, JfpService)> {
+    let mut fixture = E2EFixture::new(scenario);
+    let output = fixture.init();
+    fixture.assert_success(&output, "init");
+
+    let state_dir = fixture.ms_root.join("sync");
+    fs::create_dir_all(&state_dir)?;
+    fs::write(
+        state_dir.join("jfp-cloud-state.json"),
+        json!({ "skillRevisions": { "alpha-notes": 3, "beta-notes": 4 } }).to_string(),
+    )?;
+
+    let url = format!("http://127.0.0.1:{}", service.port);
+    let output = run_in_home(
+        &mut fixture,
+        &[
+            "--robot",
+            "remote",
+            "add",
+            "cloud",
+            &url,
+            "--remote-type",
+            "jfp-cloud",
+        ],
+        &[],
+    );
+    fixture.assert_success(&output, "remote add");
+    Ok((fixture, service))
+}
+
+fn sync_cloud(fixture: &mut E2EFixture, flags: &[&str]) -> CommandOutput {
+    let mut args = vec!["--robot", "sync", "cloud"];
+    args.extend_from_slice(flags);
+    run_in_home(fixture, &args, &[("JFP_CLOUD_TOKEN", "test-token")])
+}
+
+fn set_cloud_selection(fixture: &E2EFixture, include: &[&str], exclude: &[&str]) -> Result<()> {
+    let base = if cfg!(target_os = "macos") {
+        "Library/Application Support"
+    } else {
+        ".config"
+    };
+    let path = fixture.root.join(base).join("ms/sync.toml");
+    let mut config = SyncConfig::load_from(&path)?;
+    let remote = config
+        .remotes
+        .iter_mut()
+        .find(|remote| remote.name == "cloud")
+        .unwrap();
+    remote.include_patterns = include
+        .iter()
+        .map(|pattern| (*pattern).to_string())
+        .collect();
+    remote.exclude_patterns = exclude
+        .iter()
+        .map(|pattern| (*pattern).to_string())
+        .collect();
+    config.save_to(&path)
+}
+
+#[test]
+fn test_cloud_selection_retains_excluded_queued_uploads_and_deletions() -> Result<()> {
+    let (mut fixture, service) = jfp_fixture("sync_cloud_queued_selection")?;
+    fixture.create_skill("alpha-notes", SKILL_ALPHA)?;
+    fixture.create_skill("gamma-notes", SKILL_GAMMA)?;
+    let indexed = fixture.run_ms(&["--robot", "index"]);
+    fixture.assert_success(&indexed, "index");
+    // Exclusion must be checked before reading queued content or constructing a push.
+    fs::write(
+        local_spec(&fixture, "alpha-notes"),
+        "{ unreadable excluded skill",
+    )?;
+    let pending = json!([
+        { "skillId": "alpha-notes", "changeType": "update", "contentHash": "private",
+          "queuedAt": "2026-10-31T00:00:00Z", "baseRevisionId": 3 },
+        { "skillId": "beta-notes", "changeType": "delete", "contentHash": "old",
+          "queuedAt": "2026-10-31T00:00:00Z", "baseRevisionId": 4 },
+    ]);
+    fs::write(
+        fixture.ms_root.join("sync/jfp-cloud-state.json"),
+        json!({ "skillRevisions": { "alpha-notes": 3, "beta-notes": 4 }, "pendingQueue": pending })
+            .to_string(),
+    )?;
+    set_cloud_selection(&fixture, &["*-notes"], &["alpha-*", "beta-*"])?;
+    let output = sync_cloud(&mut fixture, &["--force"]);
+    fixture.assert_success(&output, "selective cloud sync");
+    assert!(service.deleted().is_empty());
+    let pushed = service.pushed.lock().unwrap().clone();
+    assert_eq!(pushed.len(), 1);
+    assert_eq!(pushed[0]["msSkillId"], "gamma-notes");
+    let state_path = fixture.ms_root.join("sync/jfp-cloud/cloud.json");
+    let state: Value = serde_json::from_str(&fs::read_to_string(&state_path)?)?;
+    assert_eq!(state["pendingQueue"], pending);
+    assert_eq!(state["skillRevisions"]["alpha-notes"], 3);
+    assert_eq!(state["skillRevisions"]["beta-notes"], 4);
+
+    // The no-op push path must preserve the excluded queue, too.
+    let output = sync_cloud(&mut fixture, &[]);
+    fixture.assert_success(&output, "selective cloud sync without new edits");
+    let state: Value = serde_json::from_str(&fs::read_to_string(&state_path)?)?;
+    assert_eq!(state["pendingQueue"], pending);
+    assert_eq!(service.pushed.lock().unwrap().len(), 1);
+    let before = fs::read(&state_path)?;
+    let output = sync_cloud(&mut fixture, &["--dry-run"]);
+    fixture.assert_success(&output, "selective cloud preview");
+    assert_eq!(fs::read(state_path)?, before);
+    Ok(())
+}
+
+#[test]
+fn test_cloud_queued_read_failures_preserve_work_and_hold_deletions() -> Result<()> {
+    for mismatched_id in [false, true] {
+        let scenario = if mismatched_id {
+            "sync_cloud_queued_identity_failure"
+        } else {
+            "sync_cloud_queued_read_failure"
+        };
+        let (mut fixture, service) = jfp_fixture(scenario)?;
+        fixture.create_skill("alpha-notes", SKILL_ALPHA)?;
+        fixture.create_skill("gamma-notes", SKILL_GAMMA)?;
+        let indexed = fixture.run_ms(&["--robot", "index"]);
+        fixture.assert_success(&indexed, "index");
+        let alpha_path = local_spec(&fixture, "alpha-notes");
+        let original = fs::read(&alpha_path)?;
+        if mismatched_id {
+            let mut spec: Value = serde_json::from_slice(&original)?;
+            spec["metadata"]["id"] = json!("another-skill");
+            fs::write(&alpha_path, serde_json::to_vec(&spec)?)?;
+        } else {
+            fs::write(&alpha_path, "{ unreadable queued skill")?;
+        }
+        // Put the deletion first: it must wait for all selected content reads.
+        let pending = json!([
+            { "skillId": "beta-notes", "changeType": "delete", "contentHash": "old-beta",
+              "queuedAt": "2026-10-31T00:00:00Z", "baseRevisionId": 4 },
+            { "skillId": "alpha-notes", "changeType": "update", "contentHash": "queued-alpha",
+              "queuedAt": "2026-10-31T00:00:01Z", "baseRevisionId": 3 },
+        ]);
+        fs::write(
+            fixture.ms_root.join("sync/jfp-cloud-state.json"),
+            json!({ "skillRevisions": { "alpha-notes": 3, "beta-notes": 4 }, "pendingQueue": pending })
+                .to_string(),
+        )?;
+        let state_path = fixture.ms_root.join("sync/jfp-cloud/cloud.json");
+        for _ in 0..2 {
+            let output = sync_cloud(&mut fixture, &["--force", "--push-only"]);
+            assert!(
+                !output.success,
+                "an unreadable queued update must be reported"
+            );
+            let message = error_message(&output);
+            assert!(message.contains("beta-notes (remote copy)"), "{message}");
+            assert!(message.contains("alpha-notes"), "{message}");
+            assert!(service.deleted().is_empty());
+            let pushed = service.pushed.lock().unwrap().clone();
+            assert_eq!(
+                pushed.len(),
+                1,
+                "only the unrelated valid skill may be uploaded"
+            );
+            assert_eq!(pushed[0]["msSkillId"], "gamma-notes");
+            let state: Value = serde_json::from_str(&fs::read_to_string(&state_path)?)?;
+            let retained = state["pendingQueue"].as_array().unwrap();
+            assert_eq!(retained.len(), 2);
+            for item in pending.as_array().unwrap() {
+                assert!(retained.contains(item), "queued metadata was lost: {state}");
+            }
+        }
+
+        fs::write(&alpha_path, original)?;
+        let output = sync_cloud(&mut fixture, &["--force", "--push-only"]);
+        fixture.assert_success(&output, "retry preserved cloud queue after repair");
+        assert_eq!(service.deleted(), ["beta-notes"]);
+        let pushed = service.pushed.lock().unwrap().clone();
+        assert!(
+            pushed
+                .iter()
+                .any(|item| item["msSkillId"] == "alpha-notes" && item["deleted"].is_null())
+        );
+        let state: Value = serde_json::from_str(&fs::read_to_string(state_path)?)?;
+        assert_eq!(state["pendingQueue"], json!([]));
+    }
+    Ok(())
+}
+
+#[test]
+fn test_cloud_selection_filters_incoming_content_and_tombstones() -> Result<()> {
+    let alpha = ms::core::spec_lens::parse_markdown(SKILL_ALPHA)?;
+    let gamma = ms::core::spec_lens::parse_markdown(SKILL_GAMMA)?;
+    let service = JfpService::with_changes(json!({
+        "serverTime": "2026-10-31T00:00:00Z",
+        "hasMore": false,
+        "skills": [
+            ms::sync::jfp::skill_spec_to_payload(&alpha, "remote")?,
+            ms::sync::jfp::skill_spec_to_payload(&gamma, "remote")?,
+        ],
+        "tombstones": [
+            { "msSkillId": "alpha-notes", "deletedAt": "2026-10-31T00:00:00Z", "contentHash": "alpha" },
+            { "msSkillId": "beta-notes", "deletedAt": "2026-10-31T00:00:00Z", "contentHash": "beta" },
+        ],
+    }));
+    let (mut fixture, service) = jfp_fixture_with_service("sync_cloud_pull_selection", service)?;
+    fixture.create_skill("alpha-notes", SKILL_ALPHA)?;
+    fixture.create_skill("beta-notes", SKILL_BETA)?;
+    let indexed = fixture.run_ms(&["--robot", "index"]);
+    fixture.assert_success(&indexed, "index");
+    let alpha_before = fs::read(local_spec(&fixture, "alpha-notes"))?;
+    set_cloud_selection(&fixture, &["*-notes"], &["alpha-*"])?;
+    let output = sync_cloud(&mut fixture, &["--pull-only"]);
+    fixture.assert_success(&output, "selective cloud pull");
+    assert_eq!(fs::read(local_spec(&fixture, "alpha-notes"))?, alpha_before);
+    assert!(!local_spec(&fixture, "beta-notes").exists());
+    assert!(local_spec(&fixture, "gamma-notes").exists());
+    assert!(service.pushed.lock().unwrap().is_empty());
+    let state: Value = serde_json::from_str(&fs::read_to_string(
+        fixture.ms_root.join("sync/jfp-cloud/cloud.json"),
+    )?)?;
+    assert_eq!(state["skillRevisions"]["alpha-notes"], 3);
+    Ok(())
+}
+
+#[test]
+fn test_sync_refuses_to_delete_cloud_skills_for_an_empty_archive() -> Result<()> {
+    let (mut fixture, service) = jfp_fixture("sync_refuse_empty_archive_cloud")?;
+
+    let output = sync_cloud(&mut fixture, &[]);
+    assert_eq!(
+        service.deleted(),
+        Vec::<String>::new(),
+        "an empty archive must not delete cloud skills"
+    );
+    assert!(!output.success, "the sync must fail: {}", output.stdout);
+    let message = error_message(&output);
+    assert!(
+        message.contains("would delete 2 skill(s) from remote cloud")
+            && message.contains("--force"),
+        "the refusal must count the skills and name --force: {message}"
+    );
+
+    let output = sync_cloud(&mut fixture, &["--force"]);
+    fixture.assert_success(&output, "forced sync");
+    assert_eq!(service.deleted(), ["alpha-notes", "beta-notes"]);
+    Ok(())
+}
+
+#[test]
+fn test_sync_holds_cloud_deletions_when_a_skill_cannot_be_read() -> Result<()> {
+    let (mut fixture, service) = jfp_fixture("sync_hold_cloud")?;
+    fixture.create_skill("gamma-notes", SKILL_GAMMA)?;
+    let output = fixture.run_ms(&["--robot", "index"]);
+    fixture.assert_success(&output, "index");
+    let spec = local_spec(&fixture, "gamma-notes");
+    fs::write(&spec, "{ not json")?;
+
+    let output = sync_cloud(&mut fixture, &["--force"]);
+    assert_eq!(
+        service.deleted(),
+        Vec::<String>::new(),
+        "a read error must hold cloud deletions, even with --force"
+    );
+    assert!(!output.success, "the sync must fail: {}", output.stdout);
+    let message = error_message(&output);
+    assert!(
+        message.contains("held back 2 deletion(s)")
+            && message.contains("alpha-notes (remote copy)")
+            && message.contains("beta-notes (remote copy)")
+            && message.contains("Failed to read skill gamma-notes"),
+        "the failure must name what was held and why: {message}"
+    );
+    Ok(())
+}
+
+/// A sync through ru indexes whatever `SKILL.md` a pulled repository holds.
+#[cfg(unix)]
+mod ru_repositories {
+    use super::*;
+    use ms::core::{
+        BlockType, EvidenceCoverage, EvidenceLevel, EvidenceRef, SkillBlock, SkillEvidenceIndex,
+        SkillSection, SkillSpec,
+    };
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    const GITHUB_TOKEN: &str = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+
+    fn repository_skill(description: &str) -> String {
+        format!(
+            "---\nid: repo-notes\nname: Repo Notes\ndescription: {description}\n---\n\n\
+             # Repo Notes\n\nNotes kept in a repository.\n"
+        )
+    }
+
+    /// A project with an ru remote whose stand-in reports `repo` as pulled and lists it, so a
+    /// sync runs both steps a real ru gets: the import, then the reindex.
+    struct RuRemote {
+        fixture: E2EFixture,
+        repo: TempDir,
+        reindex: Value,
+    }
+
+    impl RuRemote {
+        fn new(scenario: &str) -> Result<Self> {
+            let mut fixture = E2EFixture::new(scenario);
+            let repo = TempDir::new()?;
+            let output = fixture.init();
+            fixture.assert_success(&output, "init");
+
+            let path = repo.path().to_str().unwrap();
+            let pulled = json!({
+                "repos": [{"name": path, "path": path, "action": "pull", "status": "updated"}]
+            });
+            let ru = fixture.root.join("stand-in-ru");
+            fs::write(
+                &ru,
+                format!(
+                    "#!/bin/sh\ncase \"$1\" in\n  --version) echo 'ru 1.2.0' ;;\n  \
+                     sync) printf '%s\\n' '{pulled}' ;;\n  list) echo '{path}' ;;\nesac\n"
+                ),
+            )?;
+            fs::set_permissions(&ru, fs::Permissions::from_mode(0o755))?;
+            let mut config = fs::read_to_string(&fixture.config_path)?;
+            config.push_str(&format!(
+                "\n[ru]\nenabled = true\nru_path = \"{}\"\n",
+                ru.display()
+            ));
+            fs::write(&fixture.config_path, config)?;
+
+            let output = run_in_home(
+                &mut fixture,
+                &["--robot", "remote", "add", "repos", "ru", "--type", "ru"],
+                &[],
+            );
+            fixture.assert_success(&output, "remote add");
+            Ok(Self {
+                fixture,
+                repo,
+                reindex: Value::Null,
+            })
+        }
+
+        fn write_skill(&self, dir: &str, content: impl AsRef<[u8]>) -> Result<PathBuf> {
+            let dir = self.repo.path().join(dir);
+            fs::create_dir_all(&dir)?;
+            let path = dir.join("SKILL.md");
+            fs::write(&path, content)?;
+            Ok(path)
+        }
+
+        /// A canonical package whose rule identity cannot survive markdown reparsing.
+        fn write_canonical_package(&self) -> Result<(PathBuf, SkillSpec, SkillEvidenceIndex)> {
+            let rule_id = "reviewed-deploy-rule";
+            let excerpt = "Run the captured deployment check before publishing.";
+            let mut spec = SkillSpec::new("repo-notes", "Repo Notes");
+            spec.metadata.description = "Reviewed repository deployment guidance".to_string();
+            spec.metadata.tags = vec!["deployment".to_string()];
+            spec.sections.push(SkillSection {
+                id: "reviewed-guidance".to_string(),
+                title: "Rules".to_string(),
+                blocks: vec![SkillBlock {
+                    id: rule_id.to_string(),
+                    block_type: BlockType::Rule,
+                    content: excerpt.to_string(),
+                }],
+            });
+            let evidence = SkillEvidenceIndex {
+                rules: std::collections::BTreeMap::from([(
+                    rule_id.to_string(),
+                    vec![EvidenceRef {
+                        session_id: "ru-source-session".to_string(),
+                        message_range: (4, 4),
+                        snippet_hash: hex::encode(Sha256::digest(excerpt.as_bytes())),
+                        excerpt: Some(excerpt.to_string()),
+                        level: EvidenceLevel::Excerpt,
+                        confidence: 0.9,
+                    }],
+                )]),
+                coverage: EvidenceCoverage {
+                    total_rules: 1,
+                    rules_with_evidence: 1,
+                    avg_confidence: 0.9,
+                },
+            };
+            let skill_path =
+                self.write_skill("notes", ms::core::spec_lens::compile_markdown(&spec))?;
+            let directory = skill_path.parent().unwrap();
+            fs::write(
+                directory.join("skill.spec.json"),
+                serde_json::to_vec(&spec)?,
+            )?;
+            fs::write(
+                directory.join("evidence.json"),
+                serde_json::to_vec(&evidence)?,
+            )?;
+            fs::create_dir_all(directory.join("scripts"))?;
+            fs::create_dir_all(directory.join("assets"))?;
+            fs::write(
+                directory.join("scripts/check.sh"),
+                "echo portable-package\n",
+            )?;
+            fs::set_permissions(
+                directory.join("scripts/check.sh"),
+                fs::Permissions::from_mode(0o755),
+            )?;
+            fs::write(directory.join("assets/sample.bin"), [0, 255, 128, 1])?;
+            Ok((skill_path, spec, evidence))
+        }
+
+        /// Sync and return the errors the report carries.
+        fn sync(&mut self, flags: &[&str]) -> Vec<String> {
+            let mut args = vec!["--robot", "sync", "repos"];
+            args.extend_from_slice(flags);
+            let output = run_in_home(&mut self.fixture, &args, &[]);
+            self.fixture.assert_success(&output, "ru sync");
+            let report = output.json();
+            self.reindex = report["auto_reindex"].clone();
+            report["reports"][0]["errors"]
+                .as_array()
+                .expect("report errors")
+                .iter()
+                .map(|error| error.as_str().expect("error text").to_string())
+                .collect()
+        }
+
+        /// The reindex refused the file at `path`, and said so.
+        fn assert_reindex_refused(&self, path: &Path, reason: &str) {
+            assert_eq!(self.reindex["success"], false, "{}", self.reindex);
+            let errors = self.reindex["index"]["errors"].to_string();
+            assert!(
+                errors.contains(path.to_str().unwrap()) && errors.contains(reason),
+                "the reindex must name the file and {reason}: {errors}"
+            );
+        }
+
+        fn indexed_description(&self) -> Option<String> {
+            let spec = fs::read_to_string(local_spec(&self.fixture, "repo-notes")).ok()?;
+            let spec: Value = serde_json::from_str(&spec).expect("spec json");
+            Some(spec["metadata"]["description"].as_str()?.to_string())
+        }
+    }
+
+    #[test]
+    fn test_ru_sync_indexes_a_repository_skill() -> Result<()> {
+        let mut ru = RuRemote::new("ru_sync_indexes")?;
+        ru.write_skill("notes", repository_skill("first"))?;
+
+        let errors = ru.sync(&[]);
+        assert_eq!(ru.indexed_description().as_deref(), Some("first"));
+        assert_eq!(errors, Vec::<String>::new());
+        assert_eq!(ru.reindex["success"], true, "{}", ru.reindex);
+        assert_eq!(
+            ru.reindex["index"]["indexed"], 1,
+            "the reindex has to reach the repository, or these tests prove one step of two: {}",
+            ru.reindex
+        );
+        // Verify sync_ru wrote the skill at Base layer and auto_reindex did not rewrite it
+        // (archive history must have a single commit for repo-notes, not Project -> Base).
+        let show = run_in_home(&mut ru.fixture, &["--robot", "show", "repo-notes"], &[]);
+        ru.fixture.assert_success(&show, "show repo-notes");
+        assert_eq!(show.json()["skill"]["layer"], "base", "{}", show.stdout);
+        let archive_repo = git2::Repository::open(ru.fixture.ms_root.join("archive"))?;
+        let mut revwalk = archive_repo.revwalk()?;
+        revwalk.push_head()?;
+        let commit_count = revwalk.count();
+        assert_eq!(
+            commit_count, 1,
+            "sync_ru must write directly at Base layer without a second Project->Base rewrite commit"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_ru_sync_preserves_complete_canonical_package_in_first_commit() -> Result<()> {
+        let mut ru = RuRemote::new("ru_sync_complete_canonical")?;
+        let (source, spec, evidence) = ru.write_canonical_package()?;
+
+        assert_eq!(ru.sync(&[]), Vec::<String>::new());
+        assert_eq!(ru.reindex["success"], true, "{}", ru.reindex);
+        let archive_dir = local_spec(&ru.fixture, "repo-notes")
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let committed_spec: Value =
+            serde_json::from_slice(&fs::read(archive_dir.join("skill.spec.json"))?)?;
+        let committed_evidence: Value =
+            serde_json::from_slice(&fs::read(archive_dir.join("evidence.json"))?)?;
+        assert_eq!(committed_spec, serde_json::to_value(&spec)?);
+        assert_eq!(committed_evidence, serde_json::to_value(&evidence)?);
+        let assets: ms::core::assets::AssetSnapshot =
+            serde_json::from_slice(&fs::read(archive_dir.join("assets.json"))?)?;
+        assert_eq!(
+            assets.decoded_files()?,
+            vec![
+                (PathBuf::from("assets/sample.bin"), vec![0, 255, 128, 1]),
+                (
+                    PathBuf::from("scripts/check.sh"),
+                    b"echo portable-package\n".to_vec(),
+                ),
+            ]
+        );
+        assert!(
+            assets
+                .files
+                .iter()
+                .any(|file| { file.path == PathBuf::from("scripts/check.sh") && file.executable }),
+            "executable companion metadata must survive RU import"
+        );
+
+        let archive = git2::Repository::open(ru.fixture.ms_root.join("archive"))?;
+        let mut commits = archive.revwalk()?;
+        commits.push_head()?;
+        assert_eq!(
+            commits.count(),
+            1,
+            "RU must publish the complete package before reindex, without a lossy first commit"
+        );
+
+        // Complete disclosure uses the captured package, even if live files change.
+        fs::write(
+            source.parent().unwrap().join("scripts/check.sh"),
+            "echo unpublished-live-file\n",
+        )?;
+        let output = run_in_home(
+            &mut ru.fixture,
+            &["--robot", "load", "repo-notes", "--complete", "--no-track"],
+            &[],
+        );
+        ru.fixture
+            .assert_success(&output, "load captured RU package");
+        assert!(
+            output.json()["data"]["assets"]["files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|file| {
+                    file["path"] == "scripts/check.sh"
+                        && file["content"] == "echo portable-package\n"
+                        && file["executable"] == true
+                })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_ru_sync_refreshes_imports_when_a_later_remote_fails() -> Result<()> {
+        let mut ru = RuRemote::new("ru_sync_partial_search_refresh")?;
+        // Populate Tantivy first so SQLite's empty-index fallback cannot hide
+        // a missing refresh of the skill imported by the first remote.
+        ru.fixture.create_skill(
+            "local-anchor",
+            "---\nid: local-anchor\nname: Local Anchor\ndescription: Existing search content\n---\n\n## Rules\n\nKeep anchorcanary available.\n",
+        )?;
+        let indexed = run_in_home(&mut ru.fixture, &["--robot", "index"], &[]);
+        ru.fixture.assert_success(&indexed, "index local anchor");
+        assert_eq!(
+            search_ids(&mut ru.fixture, "anchorcanary"),
+            ["local-anchor"]
+        );
+        ru.write_skill("notes", repository_skill("partialrucanary"))?;
+
+        // RuRemote registered "repos" first. This enabled filesystem remote
+        // is intentionally missing an archive and fails after RU commits.
+        let unavailable = TempDir::new()?;
+        let unavailable_path = unavailable.path().to_str().unwrap();
+        let added = run_in_home(
+            &mut ru.fixture,
+            &[
+                "--robot",
+                "remote",
+                "add",
+                "unavailable",
+                unavailable_path,
+                "--type",
+                "filesystem",
+            ],
+            &[],
+        );
+        ru.fixture.assert_success(&added, "add failing remote");
+
+        let output = run_in_home(&mut ru.fixture, &["--robot", "sync"], &[]);
+        assert!(
+            !output.success,
+            "the later remote must fail: {}",
+            output.stdout
+        );
+        assert!(
+            error_message(&output).contains(unavailable_path),
+            "the error must come from the later remote: {}",
+            output.stdout
+        );
+        assert_eq!(
+            ru.indexed_description().as_deref(),
+            Some("partialrucanary"),
+            "RU must commit its skill before the later failure"
+        );
+        assert_eq!(
+            search_ids(&mut ru.fixture, "partialrucanary"),
+            ["repo-notes"],
+            "partial imports must be searchable before returning the sync error"
+        );
+        let state = ms::sync::SyncState::load(&ru.fixture.ms_root)?;
+        assert!(state.last_full_sync.contains_key("repos"));
+        assert!(!state.last_full_sync.contains_key("unavailable"));
+        assert!(
+            state.pending_search_updates.is_empty(),
+            "successful refresh must acknowledge the imported skill"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_ru_sync_invalid_sidecars_leave_published_package_unchanged() -> Result<()> {
+        let mut ru = RuRemote::new("ru_sync_invalid_sidecars")?;
+        let (source, spec, evidence) = ru.write_canonical_package()?;
+        assert_eq!(ru.sync(&[]), Vec::<String>::new());
+        let source_dir = source.parent().unwrap();
+        let archive_dir = local_spec(&ru.fixture, "repo-notes")
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let archive = git2::Repository::open(ru.fixture.ms_root.join("archive"))?;
+        let original_head = archive.head()?.target();
+        let package_files = [
+            "SKILL.md",
+            "skill.spec.json",
+            "evidence.json",
+            "assets.json",
+        ];
+        let original_bytes: Vec<_> = package_files
+            .iter()
+            .map(|file| fs::read(archive_dir.join(file)))
+            .collect::<std::io::Result<_>>()?;
+        let (original_record, original_origin) = {
+            let db = ms::storage::Database::open_readonly(ru.fixture.ms_root.join("ms.db"))?;
+            (
+                db.get_skill("repo-notes")?.expect("indexed RU package"),
+                db.get_skill_origin("repo-notes")?,
+            )
+        };
+
+        let valid_spec = serde_json::to_string(&spec)?;
+        let valid_evidence = serde_json::to_string(&evidence)?;
+        let valid_markdown = ms::core::spec_lens::compile_markdown(&spec);
+        let mut changed = spec.clone();
+        changed.metadata.description = "Unreviewed replacement".to_string();
+        let changed_markdown = ms::core::spec_lens::compile_markdown(&changed);
+        let mut invalid_evidence = evidence.clone();
+        invalid_evidence
+            .rules
+            .get_mut("reviewed-deploy-rule")
+            .unwrap()[0]
+            .snippet_hash = "not-the-excerpt-hash".to_string();
+        let invalid_evidence = serde_json::to_string(&invalid_evidence)?;
+        for (reason, spec_json, markdown, evidence_json) in [
+            (
+                "invalid skill.spec.json",
+                "{ broken json",
+                changed_markdown.as_str(),
+                valid_evidence.as_str(),
+            ),
+            (
+                "does not compile to SKILL.md",
+                valid_spec.as_str(),
+                changed_markdown.as_str(),
+                valid_evidence.as_str(),
+            ),
+            (
+                "excerpt hash mismatch",
+                valid_spec.as_str(),
+                valid_markdown.as_str(),
+                invalid_evidence.as_str(),
+            ),
+        ] {
+            fs::write(&source, markdown)?;
+            fs::write(source_dir.join("skill.spec.json"), spec_json)?;
+            fs::write(source_dir.join("evidence.json"), evidence_json)?;
+            fs::write(source_dir.join("scripts/check.sh"), "echo unreviewed\n")?;
+            let errors = ru.sync(&["--force"]);
+            assert!(
+                errors.iter().any(|error| {
+                    error.contains(source.to_str().unwrap()) && error.contains(reason)
+                }),
+                "the prepass must reject {reason}: {errors:?}"
+            );
+            ru.assert_reindex_refused(&source, reason);
+            assert_eq!(archive.head()?.target(), original_head, "{reason}");
+            for (file, bytes) in package_files.iter().zip(&original_bytes) {
+                assert_eq!(
+                    fs::read(archive_dir.join(file))?,
+                    *bytes,
+                    "{reason}: {file}"
+                );
+            }
+            let db = ms::storage::Database::open_readonly(ru.fixture.ms_root.join("ms.db"))?;
+            let record = db.get_skill("repo-notes")?.expect("retained RU package");
+            assert_eq!(
+                record.source_layer, original_record.source_layer,
+                "{reason}"
+            );
+            assert_eq!(
+                record.content_hash, original_record.content_hash,
+                "{reason}"
+            );
+            assert_eq!(record.assets_json, original_record.assets_json, "{reason}");
+            assert_eq!(
+                db.get_skill_origin("repo-notes")?,
+                original_origin,
+                "{reason}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_ru_sync_replacement_without_optional_files_retires_old_package_data() -> Result<()> {
+        let mut ru = RuRemote::new("ru_sync_retire_optional_files")?;
+        let (source, mut spec, _) = ru.write_canonical_package()?;
+        assert_eq!(ru.sync(&[]), Vec::<String>::new());
+
+        // Simulate a repository revision that retains a canonical spec but no
+        // longer ships evidence or companion files.
+        let previous_revision = TempDir::new()?;
+        fs::rename(
+            source.parent().unwrap(),
+            previous_revision.path().join("notes"),
+        )?;
+        spec.sections[0].blocks[0].id = "replacement-rule".to_string();
+        spec.sections[0].blocks[0].content = "Use the revised deployment instructions.".to_string();
+        let source = ru.write_skill("notes", ms::core::spec_lens::compile_markdown(&spec))?;
+        fs::write(
+            source.parent().unwrap().join("skill.spec.json"),
+            serde_json::to_vec(&spec)?,
+        )?;
+        assert_eq!(ru.sync(&[]), Vec::<String>::new());
+        assert_eq!(ru.reindex["success"], true, "{}", ru.reindex);
+
+        let archive = ms::storage::GitArchive::open(ru.fixture.ms_root.join("archive"))?;
+        let evidence = archive
+            .read_committed_evidence("repo-notes")?
+            .expect("replacement evidence coverage");
+        assert!(
+            evidence.rules.is_empty(),
+            "old evidence must not survive a replacement"
+        );
+        assert_eq!(evidence.coverage.total_rules, 1);
+        assert_eq!(evidence.coverage.rules_with_evidence, 0);
+        let assets = archive
+            .read_committed_assets("repo-notes")?
+            .expect("authoritative empty companion snapshot");
+        assert!(
+            assets.files.is_empty(),
+            "old companions must not survive a replacement"
+        );
+        let db = ms::storage::Database::open_readonly(ru.fixture.ms_root.join("ms.db"))?;
+        let record = db.get_skill("repo-notes")?.expect("replacement skill");
+        let metadata: ms::core::skill::SkillAssets = serde_json::from_str(&record.assets_json)?;
+        assert!(metadata.files.is_empty() && metadata.scripts.is_empty());
+        assert!(db.skill_came_from("repo-notes", &source)?);
+        assert_eq!(record.source_layer, "base");
+        Ok(())
+    }
+
+    #[test]
+    fn test_ru_sync_updates_a_skill_it_indexed() -> Result<()> {
+        let mut ru = RuRemote::new("ru_sync_updates")?;
+        ru.write_skill("notes", repository_skill("first"))?;
+        assert_eq!(ru.sync(&[]), Vec::<String>::new());
+
+        ru.write_skill("notes", repository_skill("second"))?;
+        let errors = ru.sync(&[]);
+        assert_eq!(
+            ru.indexed_description().as_deref(),
+            Some("second"),
+            "a repository updates its own skill without --force"
+        );
+        assert_eq!(errors, Vec::<String>::new());
+        Ok(())
+    }
+
+    #[test]
+    fn test_ru_sync_refuses_a_symlink_out_of_the_repository() -> Result<()> {
+        let mut ru = RuRemote::new("ru_sync_symlink")?;
+        let outside = TempDir::new()?;
+        let target = outside.path().join("private.md");
+        fs::write(&target, repository_skill("from outside"))?;
+        let dir = ru.repo.path().join("notes");
+        fs::create_dir_all(&dir)?;
+        let link = dir.join("SKILL.md");
+        symlink(&target, &link)?;
+
+        let errors = ru.sync(&[]);
+        assert_eq!(
+            ru.indexed_description(),
+            None,
+            "a file outside the repository must not reach the archive"
+        );
+        assert_eq!(errors.len(), 2, "a count and one problem: {errors:?}");
+        assert!(errors[1].contains(link.to_str().unwrap()), "{errors:?}");
+        ru.assert_reindex_refused(&link, "symlink");
+        Ok(())
+    }
+
+    #[test]
+    fn test_ru_sync_refuses_a_directory_symlink_out_of_the_repository() -> Result<()> {
+        let mut ru = RuRemote::new("ru_sync_dir_symlink")?;
+        let outside = TempDir::new()?;
+        fs::write(
+            outside.path().join("SKILL.md"),
+            repository_skill("from outside"),
+        )?;
+        symlink(outside.path(), ru.repo.path().join("notes"))?;
+
+        ru.sync(&[]);
+        assert_eq!(
+            ru.indexed_description(),
+            None,
+            "the reindex follows directory links, so it has to check the repository root"
+        );
+        ru.assert_reindex_refused(&ru.repo.path().join("notes/SKILL.md"), "symlink");
+        Ok(())
+    }
+
+    #[test]
+    fn test_ru_sync_scans_a_repository_skill_for_secrets() -> Result<()> {
+        let mut ru = RuRemote::new("ru_sync_secret")?;
+        let path = ru.write_skill(
+            "notes",
+            format!(
+                "{}\nexport GITHUB_TOKEN={GITHUB_TOKEN}\n",
+                repository_skill("first")
+            ),
+        )?;
+
+        let errors = ru.sync(&[]);
+        assert_eq!(errors.len(), 2, "a count and one problem: {errors:?}");
+        assert!(
+            errors[1].contains(path.to_str().unwrap()) && errors[1].contains("secret"),
+            "the report must name the file: {errors:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_ru_sync_counts_a_file_it_cannot_read() -> Result<()> {
+        let mut ru = RuRemote::new("ru_sync_unreadable")?;
+        ru.write_skill("notes", repository_skill("first"))?;
+        let bad = ru.write_skill("broken", [0xff, 0xfe, 0x00])?;
+
+        let errors = ru.sync(&[]);
+        assert_eq!(
+            errors.first().map(String::as_str),
+            Some("ru auto_index: 1 problem(s) in SKILL.md files"),
+            "{errors:?}"
+        );
+        assert!(errors[1].contains(bad.to_str().unwrap()), "{errors:?}");
+        assert_eq!(
+            ru.indexed_description().as_deref(),
+            Some("first"),
+            "one bad file must not stop the rest"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_ru_sync_counts_frontmatter_it_cannot_parse() -> Result<()> {
+        let mut ru = RuRemote::new("ru_sync_frontmatter")?;
+        let bad = ru.write_skill("notes", "---\nid: [unclosed\n---\n\n# Repo Notes\n")?;
+
+        let errors = ru.sync(&[]);
+        assert_eq!(
+            errors.first().map(String::as_str),
+            Some("ru auto_index: 1 problem(s) in SKILL.md files"),
+            "{errors:?}"
+        );
+        assert!(
+            errors[1].contains(bad.to_str().unwrap()) && errors[1].contains("frontmatter"),
+            "{errors:?}"
+        );
+        assert!(
+            !local_spec(&ru.fixture, "repo-notes").exists(),
+            "broken frontmatter must not be indexed under the heading's name"
+        );
+        ru.assert_reindex_refused(&bad, "frontmatter");
+        Ok(())
+    }
+
+    #[test]
+    fn test_ru_sync_refuses_to_replace_a_skill_from_another_source() -> Result<()> {
+        let mut ru = RuRemote::new("ru_sync_same_id")?;
+        ru.fixture
+            .create_skill("repo-notes", &repository_skill("mine"))?;
+        let output = ru.fixture.run_ms(&["--robot", "index"]);
+        ru.fixture.assert_success(&output, "index");
+        let theirs = ru.write_skill("notes", repository_skill("theirs"))?;
+
+        let errors = ru.sync(&[]);
+        assert_eq!(
+            ru.indexed_description().as_deref(),
+            Some("mine"),
+            "a repository must not replace a skill it did not write"
+        );
+        assert_eq!(errors.len(), 2, "a count and one problem: {errors:?}");
+        assert!(errors[1].contains("--force"), "{errors:?}");
+        ru.assert_reindex_refused(&theirs, "--force");
+        Ok(())
+    }
+
+    #[test]
+    fn test_ru_sync_does_not_take_over_a_skill_with_an_identical_copy() -> Result<()> {
+        let mut ru = RuRemote::new("ru_sync_identical")?;
+        ru.fixture
+            .create_skill("repo-notes", &repository_skill("mine"))?;
+        let output = ru.fixture.run_ms(&["--robot", "index"]);
+        ru.fixture.assert_success(&output, "index");
+
+        ru.write_skill("notes", repository_skill("mine"))?;
+        ru.sync(&[]);
+        let theirs = ru.write_skill("notes", repository_skill("theirs"))?;
+        ru.sync(&[]);
+        assert_eq!(
+            ru.indexed_description().as_deref(),
+            Some("mine"),
+            "a first identical copy must not become the skill's origin"
+        );
+        ru.assert_reindex_refused(&theirs, "--force");
+        Ok(())
+    }
+
+    #[test]
+    fn test_index_from_ru_refuses_to_replace_a_skill_from_another_source() -> Result<()> {
+        let mut ru = RuRemote::new("index_from_ru_same_id")?;
+        ru.fixture
+            .create_skill("repo-notes", &repository_skill("mine"))?;
+        let output = ru.fixture.run_ms(&["--robot", "index"]);
+        ru.fixture.assert_success(&output, "index");
+        ru.write_skill("notes", repository_skill("theirs"))?;
+
+        let output = ru.fixture.run_ms(&["--robot", "index", "--from-ru"]);
+        assert_eq!(ru.indexed_description().as_deref(), Some("mine"));
+        assert_eq!(output.json()["status"], "partial", "{}", output.stdout);
+        assert!(output.stdout.contains("--force"), "{}", output.stdout);
+
+        let output = ru
+            .fixture
+            .run_ms(&["--robot", "index", "--from-ru", "--force"]);
+        ru.fixture
+            .assert_success(&output, "index --from-ru --force");
+        assert_eq!(ru.indexed_description().as_deref(), Some("theirs"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_ru_sync_force_replaces_a_skill_from_another_source() -> Result<()> {
+        let mut ru = RuRemote::new("ru_sync_same_id_force")?;
+        ru.fixture
+            .create_skill("repo-notes", &repository_skill("mine"))?;
+        let output = ru.fixture.run_ms(&["--robot", "index"]);
+        ru.fixture.assert_success(&output, "index");
+        ru.write_skill("notes", repository_skill("theirs"))?;
+
+        let errors = ru.sync(&["--force"]);
+        assert_eq!(ru.indexed_description().as_deref(), Some("theirs"));
+        assert_eq!(errors, Vec::<String>::new());
+        Ok(())
+    }
+
+    #[test]
+    fn test_ru_sync_refuses_a_second_copy_of_an_id() -> Result<()> {
+        let mut ru = RuRemote::new("ru_sync_two_copies")?;
+        ru.write_skill("one", repository_skill("copy"))?;
+        ru.write_skill("two", repository_skill("copy"))?;
+
+        let errors = ru.sync(&[]);
+        assert_eq!(errors.len(), 2, "a count and one problem: {errors:?}");
+        assert!(errors[1].contains("also has id repo-notes"), "{errors:?}");
+        assert_eq!(ru.indexed_description().as_deref(), Some("copy"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_ru_sync_reindexes_only_changed_repository_not_unchanged_ones() -> Result<()> {
+        let mut ru = RuRemote::new("ru_sync_scoped_reindex")?;
+        ru.write_skill("notes", repository_skill("changed-repo"))?;
+
+        // Create a second configured RU repository containing broken frontmatter.
+        // Because the stand-in ru only reports `ru.repo` as pulled, auto_reindex must NOT
+        // scan this unchanged second repository.
+        let untouched = TempDir::new()?;
+        let bad_dir = untouched.path().join("broken");
+        fs::create_dir_all(&bad_dir)?;
+        fs::write(
+            bad_dir.join("SKILL.md"),
+            "---\nid: [unclosed\n---\n\n# Should Not Scan\n",
+        )?;
+        let mut config = fs::read_to_string(&ru.fixture.config_path)?;
+        config.push_str(&format!(
+            "skill_repos = [\"{}\", \"{}\"]\n",
+            ru.repo.path().display(),
+            untouched.path().display()
+        ));
+        fs::write(&ru.fixture.config_path, config)?;
+
+        let errors = ru.sync(&[]);
+        assert_eq!(errors, Vec::<String>::new());
+        assert_eq!(ru.reindex["success"], true, "{}", ru.reindex);
+        assert_eq!(ru.reindex["index"]["indexed"], 1, "{}", ru.reindex);
+        assert_eq!(
+            ru.reindex["index"]["package_summary"]["skills_discovered"], 1,
+            "auto_reindex must scan only the 1 changed repository, not the untouched broken repo: {}",
+            ru.reindex
+        );
+        Ok(())
+    }
 }

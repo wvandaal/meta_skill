@@ -7,8 +7,12 @@ use clap::{Args, Subcommand};
 use colored::Colorize;
 
 use crate::app::AppContext;
+use crate::cass::mining::TaintLabel;
+use crate::cli::output::{OutputFormat, emit_json};
 use crate::error::Result;
 use crate::meta_skills::{ConditionContext, MetaSkillManager, MetaSkillQuery, MetaSkillRegistry};
+use crate::security::contains_sensitive_data;
+use crate::security::secret_scanner::{contains_secrets, redact_secrets};
 use crate::utils::format::truncate_string;
 
 #[derive(Args, Debug)]
@@ -29,6 +33,10 @@ pub enum MetaCommand {
     Search(SearchArgs),
     /// Bootstrap the self-referential 'ms' skill
     Bootstrap,
+    /// Self-mine CASS sessions and usage logs to update the 'ms' meta-skill
+    Update(UpdateArgs),
+    /// Validate the 'ms' skill and all meta-skill definitions
+    Validate(ValidateArgs),
 }
 
 #[derive(Args, Debug)]
@@ -69,6 +77,14 @@ pub struct LoadArgs {
     #[arg(long, value_delimiter = ',')]
     pub tech_stacks: Vec<String>,
 
+    /// Do not record usage telemetry or feedback (keeps store read-only)
+    #[arg(long)]
+    pub no_track: bool,
+
+    /// Load source prerequisites at overview (auto), full, or not at all (off)
+    #[arg(long, value_enum, default_value = "auto")]
+    pub deps: super::load::DepsMode,
+
     /// Output as JSON
     #[arg(long)]
     pub json: bool,
@@ -92,6 +108,31 @@ pub struct SearchArgs {
     pub json: bool,
 }
 
+#[derive(Args, Debug)]
+pub struct UpdateArgs {
+    /// Maximum number of CASS sessions to mine
+    #[arg(long, default_value = "10")]
+    pub max_sessions: usize,
+
+    /// Preview updates without writing
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Output as JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct ValidateArgs {
+    /// Optional meta-skill ID to validate (defaults to 'ms' and all registered meta-skills)
+    pub id: Option<String>,
+
+    /// Output as JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
 pub fn run(ctx: &AppContext, args: &MetaArgs) -> Result<()> {
     match &args.command {
         MetaCommand::List(list_args) => run_list(ctx, list_args),
@@ -99,25 +140,43 @@ pub fn run(ctx: &AppContext, args: &MetaArgs) -> Result<()> {
         MetaCommand::Load(load_args) => run_load(ctx, load_args),
         MetaCommand::Search(search_args) => run_search(ctx, search_args),
         MetaCommand::Bootstrap => run_bootstrap(ctx),
+        MetaCommand::Update(update_args) => run_update(ctx, update_args),
+        MetaCommand::Validate(validate_args) => run_validate(ctx, validate_args),
+    }
+}
+
+fn emit_meta_output<T: serde::Serialize>(
+    ctx: &AppContext,
+    json_flag: bool,
+    payload: &T,
+) -> Result<()> {
+    if ctx.output_format != OutputFormat::Human {
+        emit_json(payload)
+    } else if json_flag {
+        println!("{}", serde_json::to_string_pretty(payload)?);
+        Ok(())
+    } else {
+        Ok(())
     }
 }
 
 fn run_list(ctx: &AppContext, args: &ListArgs) -> Result<()> {
     let mut registry = MetaSkillRegistry::new();
+    let is_robot = args.json || ctx.output_format != OutputFormat::Human;
 
     // Load meta-skills from configured paths
     let meta_skill_paths = get_meta_skill_paths(ctx);
     let count = registry.load_from_paths(&meta_skill_paths)?;
 
     if count == 0 {
-        if args.json {
-            println!("[]");
-        } else {
-            println!("No meta-skills found.");
-            println!("\nMeta-skills are stored as .toml files in:");
-            for path in &meta_skill_paths {
-                println!("  - {}", path.display());
-            }
+        if is_robot {
+            let empty: Vec<serde_json::Value> = Vec::new();
+            return emit_meta_output(ctx, args.json, &empty);
+        }
+        println!("No meta-skills found.");
+        println!("\nMeta-skills are stored as .toml files in:");
+        for path in &meta_skill_paths {
+            println!("  - {}", path.display());
         }
         return Ok(());
     }
@@ -131,7 +190,7 @@ fn run_list(ctx: &AppContext, args: &ListArgs) -> Result<()> {
 
     let results = registry.search(&query);
 
-    if args.json {
+    if is_robot {
         let json_results: Vec<_> = results
             .iter()
             .map(|ms| {
@@ -146,26 +205,26 @@ fn run_list(ctx: &AppContext, args: &ListArgs) -> Result<()> {
                 })
             })
             .collect();
-        println!("{}", serde_json::to_string_pretty(&json_results)?);
-    } else {
+        return emit_meta_output(ctx, args.json, &json_results);
+    }
+
+    println!(
+        "{} meta-skill(s) found:\n",
+        results.len().to_string().bold()
+    );
+    for ms in results {
         println!(
-            "{} meta-skill(s) found:\n",
-            results.len().to_string().bold()
+            "  {} {}",
+            ms.id.cyan().bold(),
+            format!("({})", ms.name).dimmed()
         );
-        for ms in results {
-            println!(
-                "  {} {}",
-                ms.id.cyan().bold(),
-                format!("({})", ms.name).dimmed()
-            );
-            println!("    {}", truncate(&ms.description, 60).dimmed());
-            println!(
-                "    Slices: {} | Tags: {}",
-                ms.slices.len(),
-                ms.metadata.tags.join(", ")
-            );
-            println!();
-        }
+        println!("    {}", truncate(&ms.description, 60).dimmed());
+        println!(
+            "    Slices: {} | Tags: {}",
+            ms.slices.len(),
+            ms.metadata.tags.join(", ")
+        );
+        println!();
     }
 
     Ok(())
@@ -180,54 +239,54 @@ fn run_show(ctx: &AppContext, args: &ShowArgs) -> Result<()> {
         .get(&args.id)
         .ok_or_else(|| crate::error::MsError::NotFound(format!("meta-skill: {}", args.id)))?;
 
-    if args.json {
-        println!("{}", serde_json::to_string_pretty(meta_skill)?);
-    } else {
-        println!("{}", meta_skill.name.bold().cyan());
-        println!("{}\n", "=".repeat(meta_skill.name.len()));
-        println!("{}\n", meta_skill.description);
+    if args.json || ctx.output_format != OutputFormat::Human {
+        return emit_meta_output(ctx, args.json, meta_skill);
+    }
 
-        println!("{}", "Metadata".bold());
-        println!("  ID: {}", meta_skill.id);
-        println!("  Version: {}", meta_skill.metadata.version);
-        if let Some(author) = &meta_skill.metadata.author {
-            println!("  Author: {author}");
+    println!("{}", meta_skill.name.bold().cyan());
+    println!("{}\n", "=".repeat(meta_skill.name.len()));
+    println!("{}\n", meta_skill.description);
+
+    println!("{}", "Metadata".bold());
+    println!("  ID: {}", meta_skill.id);
+    println!("  Version: {}", meta_skill.metadata.version);
+    if let Some(author) = &meta_skill.metadata.author {
+        println!("  Author: {author}");
+    }
+    println!("  Tags: {}", meta_skill.metadata.tags.join(", "));
+    println!(
+        "  Tech Stacks: {}",
+        meta_skill.metadata.tech_stacks.join(", ")
+    );
+    println!();
+
+    println!("{}", "Token Requirements".bold());
+    println!("  Minimum: {} tokens", meta_skill.min_context_tokens);
+    println!(
+        "  Recommended: {} tokens",
+        meta_skill.recommended_context_tokens
+    );
+    println!();
+
+    println!("{} ({} total)", "Slices".bold(), meta_skill.slices.len());
+    for (i, slice_ref) in meta_skill.slices.iter().enumerate() {
+        let required_badge = if slice_ref.required {
+            " [REQUIRED]".red().to_string()
+        } else {
+            String::new()
+        };
+        println!(
+            "  {}. {} (priority: {}){}",
+            i + 1,
+            slice_ref.skill_id.cyan(),
+            slice_ref.priority,
+            required_badge
+        );
+        if !slice_ref.slice_ids.is_empty() {
+            println!("     Slices: {}", slice_ref.slice_ids.join(", "));
         }
-        println!("  Tags: {}", meta_skill.metadata.tags.join(", "));
-        println!(
-            "  Tech Stacks: {}",
-            meta_skill.metadata.tech_stacks.join(", ")
-        );
-        println!();
-
-        println!("{}", "Token Requirements".bold());
-        println!("  Minimum: {} tokens", meta_skill.min_context_tokens);
-        println!(
-            "  Recommended: {} tokens",
-            meta_skill.recommended_context_tokens
-        );
-        println!();
-
-        println!("{} ({} total)", "Slices".bold(), meta_skill.slices.len());
-        for (i, slice_ref) in meta_skill.slices.iter().enumerate() {
-            let required_badge = if slice_ref.required {
-                " [REQUIRED]".red().to_string()
-            } else {
-                String::new()
-            };
-            println!(
-                "  {}. {} (priority: {}){}",
-                i + 1,
-                slice_ref.skill_id.cyan(),
-                slice_ref.priority,
-                required_badge
-            );
-            if !slice_ref.slice_ids.is_empty() {
-                println!("     Slices: {}", slice_ref.slice_ids.join(", "));
-            }
-            if !slice_ref.conditions.is_empty() {
-                println!("     Conditions: {} rule(s)", slice_ref.conditions.len());
-            }
+        if !slice_ref.conditions.is_empty() {
+            println!("     Conditions: {} rule(s)", slice_ref.conditions.len());
         }
     }
 
@@ -261,51 +320,67 @@ fn run_load(ctx: &AppContext, args: &LoadArgs) -> Result<()> {
         loaded_slices: &HashSet::new(),
     };
 
-    let result = manager.load(&meta_skill, args.budget, &condition_ctx)?;
+    let budget = crate::core::disclosure::TokenBudget {
+        tokens: args.budget,
+        mode: crate::core::disclosure::PackMode::Balanced,
+        max_per_group: usize::MAX,
+        contract: None,
+    };
+    let result =
+        manager.load_with_dependencies(&meta_skill, &budget, &condition_ctx, args.deps.into())?;
+    let source_skill_ids = super::load::meta_source_skill_ids(&result);
+    if !args.no_track {
+        super::load::record_meta_usage(ctx, &source_skill_ids, &working_dir, true);
+    }
 
-    if args.json {
+    if args.json || ctx.output_format != OutputFormat::Human {
         let json_output = serde_json::json!({
             "meta_skill_id": result.meta_skill_id,
             "tokens_used": result.tokens_used,
             "budget": args.budget,
             "slices_loaded": result.slices.len(),
             "slices_skipped": result.skipped.len(),
+            "source_skill_ids": source_skill_ids,
             "content": result.packed_content,
+            "warnings": result.warnings,
         });
-        println!("{}", serde_json::to_string_pretty(&json_output)?);
-    } else {
-        println!(
-            "{} Loaded meta-skill: {}\n",
-            "SUCCESS".green().bold(),
-            result.meta_skill_id.cyan()
-        );
-        println!(
-            "Tokens: {} / {} ({:.1}% of budget)",
-            result.tokens_used,
-            args.budget,
-            (result.tokens_used as f64 / args.budget as f64) * 100.0
-        );
-        println!("Slices loaded: {}", result.slices.len());
-
-        if !result.skipped.is_empty() {
-            println!(
-                "\n{} ({}):",
-                "Skipped slices".yellow(),
-                result.skipped.len()
-            );
-            for skip in &result.skipped {
-                let slice_info = skip
-                    .slice_id
-                    .as_ref()
-                    .map(|s| format!(":{s}"))
-                    .unwrap_or_default();
-                println!("  - {}{}: {:?}", skip.skill_id, slice_info, skip.reason);
-            }
-        }
-
-        println!("\n{}", "---".dimmed());
-        println!("{}", result.packed_content);
+        return emit_meta_output(ctx, args.json, &json_output);
     }
+
+    println!(
+        "{} Loaded meta-skill: {}\n",
+        "SUCCESS".green().bold(),
+        result.meta_skill_id.cyan()
+    );
+    println!(
+        "Tokens: {} / {} ({:.1}% of budget)",
+        result.tokens_used,
+        args.budget,
+        (result.tokens_used as f64 / args.budget as f64) * 100.0
+    );
+    println!("Slices loaded: {}", result.slices.len());
+    for warning in &result.warnings {
+        eprintln!("warning: {warning}");
+    }
+
+    if !result.skipped.is_empty() {
+        println!(
+            "\n{} ({}):",
+            "Skipped slices".yellow(),
+            result.skipped.len()
+        );
+        for skip in &result.skipped {
+            let slice_info = skip
+                .slice_id
+                .as_ref()
+                .map(|s| format!(":{s}"))
+                .unwrap_or_default();
+            println!("  - {}{}: {:?}", skip.skill_id, slice_info, skip.reason);
+        }
+    }
+
+    println!("\n{}", "---".dimmed());
+    println!("{}", result.packed_content);
 
     Ok(())
 }
@@ -323,7 +398,7 @@ fn run_search(ctx: &AppContext, args: &SearchArgs) -> Result<()> {
 
     let results = registry.search(&query);
 
-    if args.json {
+    if args.json || ctx.output_format != OutputFormat::Human {
         let json_results: Vec<_> = results
             .iter()
             .map(|ms| {
@@ -334,8 +409,9 @@ fn run_search(ctx: &AppContext, args: &SearchArgs) -> Result<()> {
                 })
             })
             .collect();
-        println!("{}", serde_json::to_string_pretty(&json_results)?);
-    } else if results.is_empty() {
+        return emit_meta_output(ctx, args.json, &json_results);
+    }
+    if results.is_empty() {
         println!("No meta-skills found matching '{}'", args.query);
     } else {
         println!(
@@ -354,9 +430,37 @@ fn run_search(ctx: &AppContext, args: &SearchArgs) -> Result<()> {
 }
 
 fn run_bootstrap(ctx: &AppContext) -> Result<()> {
+    let is_robot = ctx.output_format != OutputFormat::Human;
     if ctx.git.skill_exists("ms") {
+        if let Some(record) = ctx.db.get_skill("ms")? {
+            let already_indexed = ctx
+                .search
+                .search("meta_skill", 20)?
+                .iter()
+                .any(|hit| hit.skill_id == "ms");
+            if !already_indexed {
+                ctx.search.index_skill(&record)?;
+                ctx.search.commit()?;
+            }
+        }
+        if is_robot {
+            return emit_json(&serde_json::json!({
+                "status": "ok",
+                "skill_id": "ms",
+                "created": false,
+                "message": "Meta skill 'ms' already exists."
+            }));
+        }
         println!("Meta skill 'ms' already exists.");
         return Ok(());
+    }
+
+    if ctx.search.is_readonly() {
+        return Err(crate::error::MsError::SearchIndex(
+            tantivy::TantivyError::InternalError(
+                "Index opened in read-only mode; cannot bootstrap meta skill 'ms'".to_string(),
+            ),
+        ));
     }
 
     let content = r#"---
@@ -513,24 +617,349 @@ ms meta bootstrap
 
     tx_mgr.write_skill_with_layer(&spec, crate::core::SkillLayer::Base)?;
 
+    let scorer = crate::quality::QualityScorer::with_defaults();
+    let quality = scorer.score_spec(&spec, &crate::quality::QualityContext::default());
+    ctx.db
+        .update_skill_quality("ms", f64::from(quality.overall))?;
+    if let Some(record) = ctx.db.get_skill("ms")? {
+        ctx.search.index_skill(&record)?;
+        ctx.search.commit()?;
+    }
+
+    if is_robot {
+        return emit_json(&serde_json::json!({
+            "status": "ok",
+            "skill_id": "ms",
+            "created": true,
+            "quality_score": quality.overall,
+            "message": "Bootstrapped meta skill 'ms'."
+        }));
+    }
+
     println!("Bootstrapped meta skill 'ms'.");
     Ok(())
 }
 
-fn get_meta_skill_paths(_ctx: &AppContext) -> Vec<PathBuf> {
+fn run_update(ctx: &AppContext, args: &UpdateArgs) -> Result<()> {
+    // Ensure the 'ms' skill exists first
+    if !ctx.git.skill_exists("ms") {
+        run_bootstrap(ctx)?;
+    }
+
+    let mut spec = ctx.git.read_skill("ms")?;
+    let mut mined_patterns: Vec<String> = Vec::new();
+    let mut sessions_examined = 0usize;
+    let mut lines_refused = 0usize;
+    let mut cass_error = None;
+    let mut session_errors: Vec<String> = Vec::new();
+
+    // 1. Try mining CASS sessions for `ms` CLI usage patterns (honoring config & SafetyGate)
+    let client = crate::cass::CassClient::from_context(ctx);
+    match client.search("ms search OR ms load OR ms suggest", args.max_sessions) {
+        Ok(matches) => {
+            for m in matches.iter().take(args.max_sessions) {
+                match client.get_session(&m.path) {
+                    Ok(session) => {
+                        sessions_examined += 1;
+                        match crate::cass::mining::extract_from_session(&session) {
+                            Ok(patterns) => {
+                                for pat in &patterns {
+                                    if let crate::cass::mining::PatternType::CommandPattern {
+                                        commands,
+                                        ..
+                                    } = &pat.pattern_type
+                                    {
+                                        lines_refused += mine_ms_commands(
+                                            commands,
+                                            pat.taint_label.as_ref(),
+                                            &mut mined_patterns,
+                                        );
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    session = %m.path,
+                                    error = %err,
+                                    "failed to extract patterns from session during meta update"
+                                );
+                                session_errors.push(format!("{}: {err}", m.path));
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            session = %m.path,
+                            error = %err,
+                            "failed to load session during meta update"
+                        );
+                        session_errors.push(format!("{}: {err}", m.path));
+                    }
+                }
+            }
+        }
+        Err(err) => cass_error = Some(err.to_string()),
+    }
+
+    // 2. Also incorporate top frequently loaded skills from local usage telemetry
+    if let Ok((_total_loads, per_skill_counts, _last_loaded)) = ctx.db.get_skill_usage_stats() {
+        let mut usage_pairs: Vec<(String, u64)> = per_skill_counts
+            .into_iter()
+            .filter(|(_, count)| *count > 0)
+            .collect();
+        usage_pairs.sort_by(|a, b| b.1.cmp(&a.1));
+        for (skill_id, count) in usage_pairs.into_iter().take(3) {
+            mined_patterns.push(format!("ms load {skill_id} # loaded {count} time(s)"));
+        }
+    }
+
+    let mut updated = false;
+    if !mined_patterns.is_empty() {
+        let section_id = "mined-usage-patterns";
+        let content_block = format!(
+            "Observed high-signal `ms` workflow commands:\n```bash\n{}\n```",
+            mined_patterns.join("\n")
+        );
+        if let Some(sec) = spec.sections.iter_mut().find(|s| s.id == section_id) {
+            sec.blocks = vec![crate::core::SkillBlock {
+                id: "mined-commands".to_string(),
+                block_type: crate::core::BlockType::Command,
+                content: content_block,
+            }];
+        } else {
+            spec.sections.push(crate::core::SkillSection {
+                id: section_id.to_string(),
+                title: "Mined Usage Patterns".to_string(),
+                blocks: vec![crate::core::SkillBlock {
+                    id: "mined-commands".to_string(),
+                    block_type: crate::core::BlockType::Command,
+                    content: content_block,
+                }],
+            });
+        }
+        updated = true;
+    }
+
+    if updated && !args.dry_run {
+        let tx_mgr =
+            crate::storage::TxManager::new(ctx.db.clone(), ctx.git.clone(), ctx.ms_root.clone())?;
+        tx_mgr.write_skill_with_layer(&spec, crate::core::SkillLayer::Base)?;
+        if let Some(record) = ctx.db.get_skill("ms")? {
+            ctx.search.index_skill(&record)?;
+            ctx.search.commit()?;
+        }
+    }
+
+    let complete = cass_error.is_none() && session_errors.is_empty() && lines_refused == 0;
+    let payload = serde_json::json!({
+        "status": if complete { "ok" } else { "partial" },
+        "skill_id": "ms",
+        "sessions_examined": sessions_examined,
+        "patterns_added": mined_patterns.len(),
+        "patterns": mined_patterns,
+        "lines_refused": lines_refused,
+        "cass_error": cass_error,
+        "session_errors": session_errors,
+        "updated": updated && !args.dry_run,
+        "dry_run": args.dry_run,
+    });
+
+    if args.json || ctx.output_format != OutputFormat::Human {
+        return emit_meta_output(ctx, args.json, &payload);
+    }
+
+    println!(
+        "{} Meta skill 'ms' update complete (sessions: {}, patterns: {}, dry_run: {})",
+        "✓".green().bold(),
+        sessions_examined,
+        mined_patterns.len(),
+        args.dry_run
+    );
+    if lines_refused > 0 {
+        println!(
+            "{} Refused {lines_refused} command line(s) that may hold sensitive data",
+            "!".yellow()
+        );
+    }
+    if let Some(err) = &cass_error {
+        println!("{} Mined no sessions: {err}", "!".yellow());
+    }
+    for err in &session_errors {
+        println!("{} Failed to process session: {err}", "!".yellow());
+    }
+    Ok(())
+}
+
+/// Add a session's `ms` commands to `mined` and return how many it refused. The skill is
+/// written with no review, so a pattern with sensitive evidence is refused whole: its label
+/// came from the message, and the line alone can't show it's clean. Any other line is
+/// redacted, and refused if a detector still fires on what's left.
+fn mine_ms_commands(
+    commands: &[String],
+    label: Option<&TaintLabel>,
+    mined: &mut Vec<String>,
+) -> usize {
+    let tainted = label.is_some();
+    let mut refused = 0;
+    for cmd in commands {
+        let line = cmd.lines().next().unwrap_or("").trim();
+        if !line.split_whitespace().any(|word| word == "ms") {
+            continue;
+        }
+        let redacted = redact_secrets(line);
+        if tainted || contains_secrets(&redacted) || contains_sensitive_data(&redacted) {
+            refused += 1;
+        } else if mined.len() < 10 && !mined.contains(&redacted) {
+            mined.push(redacted);
+        }
+    }
+    refused
+}
+
+fn run_validate(ctx: &AppContext, args: &ValidateArgs) -> Result<()> {
+    let mut issues: Vec<String> = Vec::new();
+    let mut ms_skill_valid = false;
+    let mut ms_quality_score = 0.0_f32;
+    let mut roundtrip_ok = false;
+
+    // 1. Validate the self-referential 'ms' skill if present (or if specifically requested)
+    if args.id.as_deref().unwrap_or("ms") == "ms" {
+        if ctx.git.skill_exists("ms") {
+            let spec = ctx.git.read_skill("ms")?;
+            roundtrip_ok = crate::core::spec_lens::SpecLens
+                .verify_roundtrip(&spec)
+                .is_ok();
+            if !roundtrip_ok {
+                issues.push("Meta skill 'ms' failed markdown roundtrip verification".to_string());
+            }
+            let scorer = crate::quality::QualityScorer::with_defaults();
+            let q = scorer.score_spec(&spec, &crate::quality::QualityContext::default());
+            ms_quality_score = q.overall;
+            ms_skill_valid = roundtrip_ok && !spec.sections.is_empty();
+        } else if args.id.as_deref() == Some("ms") {
+            return Err(crate::error::MsError::SkillNotFound(
+                "Meta skill 'ms' is not bootstrapped yet (run `ms meta bootstrap`)".to_string(),
+            ));
+        }
+    }
+
+    // 2. Validate TOML meta-skills in MetaSkillRegistry
+    let mut registry = MetaSkillRegistry::new();
+    let meta_skill_paths = get_meta_skill_paths(ctx);
+    let loaded_count = registry.load_from_paths(&meta_skill_paths)?;
+    let mut validated_toml = Vec::new();
+
+    let query = MetaSkillQuery {
+        text: None,
+        tags: Vec::new(),
+        tech_stack: None,
+    };
+    for ms in registry.search(&query) {
+        if let Some(ref target_id) = args.id {
+            if target_id != "ms" && &ms.id != target_id {
+                continue;
+            }
+        }
+        let mut slice_errors = Vec::new();
+        for slice_ref in &ms.slices {
+            if slice_ref.required && ctx.db.get_skill(&slice_ref.skill_id)?.is_none() {
+                let msg = format!(
+                    "Meta-skill '{}' references missing required skill '{}'",
+                    ms.id, slice_ref.skill_id
+                );
+                slice_errors.push(msg.clone());
+                issues.push(msg);
+            }
+        }
+        validated_toml.push(serde_json::json!({
+            "id": ms.id,
+            "slice_count": ms.slices.len(),
+            "valid": slice_errors.is_empty(),
+            "errors": slice_errors,
+        }));
+    }
+
+    if let Some(ref target_id) = args.id {
+        if target_id != "ms" && validated_toml.is_empty() {
+            return Err(crate::error::MsError::SkillNotFound(format!(
+                "Meta-skill '{target_id}' not found"
+            )));
+        }
+    } else if !ctx.git.skill_exists("ms") && validated_toml.is_empty() {
+        issues.push(
+            "No meta-skills found: 'ms' is not bootstrapped (run `ms meta bootstrap`) and no TOML meta-skills are registered"
+                .to_string(),
+        );
+    }
+
+    let ok = issues.is_empty();
+    let payload = serde_json::json!({
+        "status": if ok { "ok" } else { "invalid" },
+        "ok": ok,
+        "ms_skill_bootstrapped": ctx.git.skill_exists("ms"),
+        "ms_skill_valid": ms_skill_valid,
+        "ms_roundtrip_ok": roundtrip_ok,
+        "ms_quality_score": ms_quality_score,
+        "toml_meta_skills_loaded": loaded_count,
+        "toml_meta_skills": validated_toml,
+        "issues": issues,
+    });
+
+    if args.json || ctx.output_format != OutputFormat::Human {
+        emit_meta_output(ctx, args.json, &payload)?;
+        if !ok {
+            return Err(crate::error::MsError::ReportedValidationFailed(format!(
+                "meta-skill validation failed with {} issue(s)",
+                issues.len()
+            )));
+        }
+        return Ok(());
+    }
+
+    if ok {
+        println!(
+            "{} Meta-skill validation passed (ms_bootstrapped={}, toml_meta_skills={}, quality={:.2})",
+            "✓".green().bold(),
+            ctx.git.skill_exists("ms"),
+            loaded_count,
+            ms_quality_score
+        );
+        Ok(())
+    } else {
+        println!(
+            "{} Meta-skill validation found issues:",
+            "!".yellow().bold()
+        );
+        for issue in &issues {
+            println!("  - {issue}");
+        }
+        Err(crate::error::MsError::ValidationFailed(format!(
+            "meta-skill validation failed with {} issue(s)",
+            issues.len()
+        )))
+    }
+}
+
+fn get_meta_skill_paths(ctx: &AppContext) -> Vec<PathBuf> {
     let mut paths = Vec::new();
+
+    // Active ms_root meta-skills directory
+    let root_meta = ctx.ms_root.join("meta-skills");
+    if root_meta.exists() {
+        paths.push(root_meta);
+    }
 
     // Project meta-skills directory
     let working_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let project_meta = working_dir.join(".ms").join("meta-skills");
-    if project_meta.exists() {
+    if project_meta.exists() && !paths.contains(&project_meta) {
         paths.push(project_meta);
     }
 
     // Global meta-skills directory
     if let Some(home) = dirs::home_dir() {
         let global_meta = home.join(".ms").join("meta-skills");
-        if global_meta.exists() {
+        if global_meta.exists() && !paths.contains(&global_meta) {
             paths.push(global_meta);
         }
     }
@@ -566,4 +995,37 @@ fn detect_tech_stacks(working_dir: &std::path::Path) -> Vec<String> {
 
 fn truncate(s: &str, max_len: usize) -> String {
     truncate_string(s, max_len)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct TestCli {
+        #[command(subcommand)]
+        cmd: MetaCommand,
+    }
+
+    #[test]
+    fn test_parse_meta_update_and_validate() {
+        let u = TestCli::parse_from(["test", "update", "--max-sessions", "5", "--dry-run"]);
+        assert!(matches!(
+            u.cmd,
+            MetaCommand::Update(UpdateArgs {
+                max_sessions: 5,
+                dry_run: true,
+                ..
+            })
+        ));
+
+        let v = TestCli::parse_from(["test", "validate", "ms", "--json"]);
+        if let MetaCommand::Validate(args) = v.cmd {
+            assert_eq!(args.id.as_deref(), Some("ms"));
+            assert!(args.json);
+        } else {
+            panic!("Expected Validate subcommand");
+        }
+    }
 }

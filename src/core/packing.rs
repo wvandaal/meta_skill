@@ -86,16 +86,42 @@ pub struct PackResult {
 }
 
 /// Packing errors.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, thiserror::Error)]
 pub enum PackError {
+    #[error(
+        "mandatory slice '{slice_id}' needs {required_tokens} tokens, but only {available_tokens} are available"
+    )]
     MandatorySliceOmitted {
         slice_id: String,
         required_tokens: usize,
         available_tokens: usize,
     },
-    InsufficientBudget {
+    #[error("token budget is too small: need {required} tokens, have {available}")]
+    InsufficientBudget { required: usize, available: usize },
+    #[error("mandatory slice '{slice_id}' is missing or unavailable in this context")]
+    MissingMandatorySlice { slice_id: String },
+    #[error("slice '{slice_id}' requires missing slice '{dependency_id}'")]
+    MissingDependency {
+        slice_id: String,
+        dependency_id: String,
+    },
+    #[error("slice dependency cycle includes '{slice_id}'")]
+    DependencyCycle { slice_id: String },
+    #[error("mandatory slice '{slice_id}' belongs to an excluded group")]
+    ExcludedMandatorySlice { slice_id: String },
+    #[error("group '{group}' requires {required} slices, exceeding its limit of {maximum}")]
+    GroupLimitExceeded {
+        group: String,
         required: usize,
-        available: usize,
+        maximum: usize,
+    },
+    #[error(
+        "required coverage group '{group}' needs {required} slices, but only {included} can be included within the packing constraints"
+    )]
+    UnsatisfiedCoverage {
+        group: String,
+        required: usize,
+        included: usize,
     },
 }
 
@@ -109,14 +135,6 @@ impl ConstrainedPacker {
         constraints: &PackConstraints,
         mode: PackMode,
     ) -> Result<PackResult, PackError> {
-        if constraints.budget == 0 {
-            return Ok(PackResult {
-                slices: Vec::new(),
-                total_tokens: 0,
-                coverage_satisfied: true,
-            });
-        }
-
         let excluded_groups = normalize_groups(&constraints.excluded_groups);
         let required_coverage = merge_required_coverage(constraints);
         let max_per_group = contract_max_per_group(constraints);
@@ -124,30 +142,52 @@ impl ConstrainedPacker {
         let mut selected: Vec<SkillSlice> = Vec::new();
         let mut selected_ids: HashSet<String> = HashSet::new();
 
-        let mut mandatory = collect_mandatory_slices(slices, constraints);
+        let mandatory = collect_mandatory_slices(slices, constraints)?;
+        let mandatory_ids: HashSet<String> =
+            mandatory.iter().map(|slice| slice.id.clone()).collect();
+        for slice in &mandatory {
+            if is_excluded(slice, &excluded_groups) {
+                return Err(PackError::ExcludedMandatorySlice {
+                    slice_id: slice.id.clone(),
+                });
+            }
+        }
+        for (group, count) in count_groups(&mandatory) {
+            if count > max_per_group {
+                return Err(PackError::GroupLimitExceeded {
+                    group,
+                    required: count,
+                    maximum: max_per_group,
+                });
+            }
+        }
+        for quota in &required_coverage {
+            if quota.min_count > max_per_group {
+                return Err(PackError::GroupLimitExceeded {
+                    group: quota.group.clone(),
+                    required: quota.min_count,
+                    maximum: max_per_group,
+                });
+            }
+        }
         let required_tokens = mandatory
             .iter()
             .map(|slice| slice.token_estimate)
             .sum::<usize>();
 
         if required_tokens > constraints.budget {
-            if constraints.fail_on_mandatory_omission {
+            if constraints.fail_on_mandatory_omission || contract.is_some() {
                 return Err(PackError::MandatorySliceOmitted {
                     slice_id: "mandatory".to_string(),
                     required_tokens,
                     available_tokens: constraints.budget,
                 });
             }
-            mandatory.sort_by(|a, b| {
-                score_slice_with_contract(b, mode, contract)
-                    .partial_cmp(&score_slice_with_contract(a, mode, contract))
-                    .unwrap_or(Ordering::Equal)
-            });
         }
 
         let mut remaining = constraints.budget;
         for slice in mandatory {
-            if remaining < slice.token_estimate {
+            if remaining < slice.token_estimate || !deps_satisfied(&slice, &selected_ids) {
                 continue;
             }
             remaining -= slice.token_estimate;
@@ -156,6 +196,74 @@ impl ConstrainedPacker {
         }
 
         let mut group_counts = count_groups(&selected);
+
+        // Reserve required coverage, including prerequisites, before spending any
+        // budget on optional overview or high-utility content.
+        for quota in &required_coverage {
+            while group_counts.get(&quota.group).copied().unwrap_or(0) < quota.min_count {
+                let group_slices: Vec<&SkillSlice> = slices
+                    .iter()
+                    .filter(|slice| slice.coverage_group.as_deref() == Some(quota.group.as_str()))
+                    .filter(|slice| !selected_ids.contains(&slice.id))
+                    .filter(|slice| !is_excluded(slice, &excluded_groups))
+                    .collect();
+                let ranked = rank_by_density(
+                    &group_slices,
+                    &group_counts,
+                    &constraints.recent_slice_ids,
+                    mode,
+                    contract,
+                );
+                let mut options = Vec::new();
+                for slice in ranked {
+                    let mut closure = Vec::new();
+                    if add_with_transitive_requires(
+                        slice,
+                        slices,
+                        &mut selected_ids.clone(),
+                        &mut HashSet::new(),
+                        &mut closure,
+                    )
+                    .is_err()
+                    {
+                        continue;
+                    }
+                    let tokens = closure
+                        .iter()
+                        .map(|slice| slice.token_estimate)
+                        .sum::<usize>();
+                    if tokens > remaining {
+                        continue;
+                    }
+                    let mut counts = group_counts.clone();
+                    if closure.iter().all(|slice| {
+                        if !can_add_slice(slice, &excluded_groups, &counts, max_per_group) {
+                            return false;
+                        }
+                        add_group_count(&mut counts, slice);
+                        true
+                    }) {
+                        options.push((tokens, closure));
+                    }
+                }
+                // Minimize the cost of the hard requirements. Stable sorting
+                // retains utility/deterministic ID ordering for equal costs.
+                options.sort_by_key(|(tokens, _)| *tokens);
+                let Some((tokens, closure)) = options.into_iter().next() else {
+                    return Err(PackError::UnsatisfiedCoverage {
+                        group: quota.group.clone(),
+                        required: quota.min_count,
+                        included: group_counts.get(&quota.group).copied().unwrap_or(0),
+                    });
+                };
+                remaining -= tokens;
+                for slice in closure {
+                    selected_ids.insert(slice.id.clone());
+                    add_group_count(&mut group_counts, &slice);
+                    selected.push(slice);
+                }
+            }
+        }
 
         if let Some(overview) = slices
             .iter()
@@ -168,47 +276,8 @@ impl ConstrainedPacker {
             {
                 selected_ids.insert(overview.id.clone());
                 selected.push(overview.clone());
-                remaining = remaining.saturating_sub(overview.token_estimate);
+                remaining -= overview.token_estimate;
                 add_group_count(&mut group_counts, overview);
-            }
-        }
-
-        for quota in &required_coverage {
-            let mut count = group_counts.get(&quota.group).copied().unwrap_or(0);
-            if count >= quota.min_count {
-                continue;
-            }
-            let group_slices: Vec<&SkillSlice> = slices
-                .iter()
-                .filter(|slice| slice.coverage_group.as_deref() == Some(quota.group.as_str()))
-                .filter(|slice| !selected_ids.contains(&slice.id))
-                .filter(|slice| !is_excluded(slice, &excluded_groups))
-                .collect();
-            let ranked = rank_by_density(
-                &group_slices,
-                &group_counts,
-                &constraints.recent_slice_ids,
-                mode,
-                contract,
-            );
-            for slice in ranked {
-                if count >= quota.min_count {
-                    break;
-                }
-                if slice.token_estimate > remaining {
-                    continue;
-                }
-                if !deps_satisfied(slice, &selected_ids) {
-                    continue;
-                }
-                if !can_add_slice(slice, &excluded_groups, &group_counts, max_per_group) {
-                    continue;
-                }
-                selected_ids.insert(slice.id.clone());
-                selected.push(slice.clone());
-                remaining -= slice.token_estimate;
-                add_group_count(&mut group_counts, slice);
-                count += 1;
             }
         }
 
@@ -217,28 +286,18 @@ impl ConstrainedPacker {
             .filter(|slice| !selected_ids.contains(&slice.id))
             .filter(|slice| !is_excluded(slice, &excluded_groups))
             .collect();
-        let ranked = rank_by_density(
+        celf_select_from_candidates(
             &candidates,
-            &group_counts,
+            &mut selected,
+            &mut selected_ids,
+            &mut group_counts,
+            &mut remaining,
             &constraints.recent_slice_ids,
             mode,
             contract,
+            max_per_group,
+            &excluded_groups,
         );
-        for slice in ranked {
-            if slice.token_estimate > remaining {
-                continue;
-            }
-            if !deps_satisfied(slice, &selected_ids) {
-                continue;
-            }
-            if !can_add_slice(slice, &excluded_groups, &group_counts, max_per_group) {
-                continue;
-            }
-            selected_ids.insert(slice.id.clone());
-            selected.push(slice.clone());
-            remaining -= slice.token_estimate;
-            add_group_count(&mut group_counts, slice);
-        }
 
         for _ in 0..constraints.max_improvement_passes {
             if !try_improve(
@@ -249,6 +308,8 @@ impl ConstrainedPacker {
                 mode,
                 max_per_group,
                 &excluded_groups,
+                &mandatory_ids,
+                &required_coverage,
             ) {
                 break;
             }
@@ -265,13 +326,25 @@ impl ConstrainedPacker {
             &excluded_groups,
         );
 
-        let coverage_satisfied = check_coverage(&selected, &required_coverage);
-        let total_tokens = constraints.budget.saturating_sub(remaining);
+        for quota in &required_coverage {
+            let included = count_groups(&selected)
+                .get(&quota.group)
+                .copied()
+                .unwrap_or(0);
+            if included < quota.min_count {
+                return Err(PackError::UnsatisfiedCoverage {
+                    group: quota.group.clone(),
+                    required: quota.min_count,
+                    included,
+                });
+            }
+        }
+        let total_tokens = selected.iter().map(|s| s.token_estimate).sum();
 
         Ok(PackResult {
             slices: selected,
             total_tokens,
-            coverage_satisfied,
+            coverage_satisfied: true,
         })
     }
 }
@@ -305,10 +378,41 @@ fn merge_required_coverage(constraints: &PackConstraints) -> Vec<CoverageQuota> 
     items
 }
 
+fn add_with_transitive_requires(
+    slice: &SkillSlice,
+    all_slices: &[SkillSlice],
+    seen: &mut HashSet<String>,
+    visiting: &mut HashSet<String>,
+    mandatory: &mut Vec<SkillSlice>,
+) -> Result<(), PackError> {
+    if seen.contains(&slice.id) {
+        return Ok(());
+    }
+    if !visiting.insert(slice.id.clone()) {
+        return Err(PackError::DependencyCycle {
+            slice_id: slice.id.clone(),
+        });
+    }
+    for req_id in &slice.requires {
+        let req_slice = all_slices.iter().find(|s| &s.id == req_id).ok_or_else(|| {
+            PackError::MissingDependency {
+                slice_id: slice.id.clone(),
+                dependency_id: req_id.clone(),
+            }
+        })?;
+        add_with_transitive_requires(req_slice, all_slices, seen, visiting, mandatory)?;
+    }
+    visiting.remove(&slice.id);
+    if seen.insert(slice.id.clone()) {
+        mandatory.push(slice.clone());
+    }
+    Ok(())
+}
+
 fn collect_mandatory_slices(
     slices: &[SkillSlice],
     constraints: &PackConstraints,
-) -> Vec<SkillSlice> {
+) -> Result<Vec<SkillSlice>, PackError> {
     let mut mandatory_specs = constraints.mandatory_slices.clone();
     if let Some(contract) = &constraints.contract {
         for id in &contract.mandatory_slices {
@@ -317,26 +421,40 @@ fn collect_mandatory_slices(
     }
 
     let mut seen: HashSet<String> = HashSet::new();
+    let mut visiting: HashSet<String> = HashSet::new();
     let mut mandatory: Vec<SkillSlice> = Vec::new();
     for spec in mandatory_specs {
         match spec {
             MandatorySlice::ById(id) => {
-                if let Some(slice) = slices.iter().find(|slice| slice.id == id) {
-                    if seen.insert(slice.id.clone()) {
-                        mandatory.push(slice.clone());
+                let slice = slices.iter().find(|slice| slice.id == id).ok_or_else(|| {
+                    PackError::MissingMandatorySlice {
+                        slice_id: id.clone(),
                     }
-                }
+                })?;
+                add_with_transitive_requires(
+                    slice,
+                    slices,
+                    &mut seen,
+                    &mut visiting,
+                    &mut mandatory,
+                )?;
             }
             MandatorySlice::ByPredicate(predicate) => {
                 for slice in slices {
-                    if matches_predicate(slice, &predicate) && seen.insert(slice.id.clone()) {
-                        mandatory.push(slice.clone());
+                    if matches_predicate(slice, &predicate) {
+                        add_with_transitive_requires(
+                            slice,
+                            slices,
+                            &mut seen,
+                            &mut visiting,
+                            &mut mandatory,
+                        )?;
                     }
                 }
             }
         }
     }
-    mandatory
+    Ok(mandatory)
 }
 
 fn matches_predicate(slice: &SkillSlice, predicate: &MandatoryPredicate) -> bool {
@@ -403,6 +521,154 @@ fn deps_satisfied(slice: &SkillSlice, selected_ids: &HashSet<String>) -> bool {
     slice.requires.iter().all(|req| selected_ids.contains(req))
 }
 
+fn marginal_density(
+    slice: &SkillSlice,
+    group_counts: &HashMap<String, usize>,
+    recent: &HashSet<&str>,
+    mode: PackMode,
+    contract: Option<&PackContract>,
+) -> (f32, usize) {
+    let base = score_slice_with_contract(slice, mode, contract);
+    let density = base / slice.token_estimate.max(1) as f32;
+    let group_count = slice
+        .coverage_group
+        .as_ref()
+        .and_then(|group| group_counts.get(group))
+        .copied()
+        .unwrap_or(0);
+    let group_penalty = 0.8_f32.powi(group_count as i32);
+    let novelty_penalty = if recent.contains(slice.id.as_str()) {
+        0.6
+    } else {
+        1.0
+    };
+    (density * group_penalty * novelty_penalty, group_count)
+}
+
+#[derive(Clone, Debug)]
+struct CelfEntry<'a> {
+    density: f32,
+    group_count_at_eval: usize,
+    slice: &'a SkillSlice,
+}
+
+impl PartialEq for CelfEntry<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.density.to_bits() == other.density.to_bits() && self.slice.id == other.slice.id
+    }
+}
+
+impl Eq for CelfEntry<'_> {}
+
+impl PartialOrd for CelfEntry<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for CelfEntry<'_> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.density
+            .partial_cmp(&other.density)
+            .unwrap_or(Ordering::Equal)
+            .then_with(|| other.slice.id.cmp(&self.slice.id))
+    }
+}
+
+/// CELF (Cost-Effective Lazy Forward) submodular greedy selection.
+///
+/// Exploits diminishing marginal returns (`0.8^group_count`) by lazily re-evaluating
+/// the top priority-queue candidate only when its coverage group's count has increased
+/// since the entry's upper-bound density was computed. Also re-queues slices whose
+/// `requires` dependencies become satisfied as earlier slices are selected.
+fn celf_select_from_candidates(
+    candidates: &[&SkillSlice],
+    selected: &mut Vec<SkillSlice>,
+    selected_ids: &mut HashSet<String>,
+    group_counts: &mut HashMap<String, usize>,
+    remaining: &mut usize,
+    recent_slice_ids: &[String],
+    mode: PackMode,
+    contract: Option<&PackContract>,
+    max_per_group: usize,
+    excluded: &HashSet<String>,
+) {
+    let recent: HashSet<&str> = recent_slice_ids
+        .iter()
+        .map(std::string::String::as_str)
+        .collect();
+    let mut heap = std::collections::BinaryHeap::with_capacity(candidates.len());
+    for &slice in candidates {
+        let (density, group_count_at_eval) =
+            marginal_density(slice, group_counts, &recent, mode, contract);
+        heap.push(CelfEntry {
+            density,
+            group_count_at_eval,
+            slice,
+        });
+    }
+
+    let mut deferred_for_deps: Vec<&SkillSlice> = Vec::new();
+
+    while let Some(entry) = heap.pop() {
+        let slice = entry.slice;
+        if selected_ids.contains(&slice.id) {
+            continue;
+        }
+        if slice.token_estimate > *remaining {
+            continue;
+        }
+        if !can_add_slice(slice, excluded, group_counts, max_per_group) {
+            continue;
+        }
+        if !deps_satisfied(slice, selected_ids) {
+            deferred_for_deps.push(slice);
+            continue;
+        }
+
+        let current_group_count = slice
+            .coverage_group
+            .as_ref()
+            .and_then(|group| group_counts.get(group))
+            .copied()
+            .unwrap_or(0);
+
+        if entry.group_count_at_eval != current_group_count {
+            let (new_density, new_count) =
+                marginal_density(slice, group_counts, &recent, mode, contract);
+            heap.push(CelfEntry {
+                density: new_density,
+                group_count_at_eval: new_count,
+                slice,
+            });
+            continue;
+        }
+
+        selected_ids.insert(slice.id.clone());
+        selected.push(slice.clone());
+        *remaining -= slice.token_estimate;
+        add_group_count(group_counts, slice);
+
+        if !deferred_for_deps.is_empty() {
+            let mut still_deferred = Vec::new();
+            for def_slice in std::mem::take(&mut deferred_for_deps) {
+                if deps_satisfied(def_slice, selected_ids) {
+                    let (density, group_count_at_eval) =
+                        marginal_density(def_slice, group_counts, &recent, mode, contract);
+                    heap.push(CelfEntry {
+                        density,
+                        group_count_at_eval,
+                        slice: def_slice,
+                    });
+                } else {
+                    still_deferred.push(def_slice);
+                }
+            }
+            deferred_for_deps = still_deferred;
+        }
+    }
+}
+
 fn rank_by_density<'a>(
     slices: &[&'a SkillSlice],
     group_counts: &HashMap<String, usize>,
@@ -417,19 +683,8 @@ fn rank_by_density<'a>(
     let mut scored: Vec<(f32, &'a SkillSlice)> = slices
         .iter()
         .map(|slice| {
-            let base = score_slice_with_contract(slice, mode, contract);
-            let density = base / slice.token_estimate.max(1) as f32;
-            let group_penalty = slice
-                .coverage_group
-                .as_ref()
-                .and_then(|group| group_counts.get(group))
-                .map_or(1.0, |count| 0.8_f32.powi(*count as i32));
-            let novelty_penalty = if recent.contains(slice.id.as_str()) {
-                0.6
-            } else {
-                1.0
-            };
-            (density * group_penalty * novelty_penalty, *slice)
+            let (score, _) = marginal_density(slice, group_counts, &recent, mode, contract);
+            (score, *slice)
         })
         .collect();
     scored.sort_by(|a, b| {
@@ -506,13 +761,6 @@ fn contract_weight(slice: &SkillSlice, contract: Option<&PackContract>) -> f32 {
     weight.max(0.0)
 }
 
-fn check_coverage(slices: &[SkillSlice], quotas: &[CoverageQuota]) -> bool {
-    let counts = count_groups(slices);
-    quotas
-        .iter()
-        .all(|quota| counts.get(&quota.group).copied().unwrap_or(0) >= quota.min_count)
-}
-
 fn try_improve(
     slices: &[SkillSlice],
     selected: &mut Vec<SkillSlice>,
@@ -521,12 +769,13 @@ fn try_improve(
     mode: PackMode,
     max_per_group: usize,
     excluded: &HashSet<String>,
+    mandatory_ids: &HashSet<String>,
+    required_coverage: &[CoverageQuota],
 ) -> bool {
     if selected.is_empty() {
         return false;
     }
 
-    let mandatory_ids = collect_mandatory_ids(slices, constraints);
     let mut group_counts = count_groups(selected);
     let remaining_budget = constraints
         .budget
@@ -614,6 +863,14 @@ fn try_improve(
             if !can_add_slice(candidate, excluded, &temp_group_counts, max_per_group) {
                 continue;
             }
+            // A utility improvement must preserve every hard coverage quota.
+            let mut replacement_counts = temp_group_counts.clone();
+            add_group_count(&mut replacement_counts, candidate);
+            if required_coverage.iter().any(|quota| {
+                replacement_counts.get(&quota.group).copied().unwrap_or(0) < quota.min_count
+            }) {
+                continue;
+            }
 
             selected_ids.remove(&removed_id);
             selected.remove(remove_idx);
@@ -643,7 +900,7 @@ fn fill_from_candidates(
     let used_tokens: usize = selected.iter().map(|s| s.token_estimate).sum();
     let mut remaining = constraints.budget.saturating_sub(used_tokens);
 
-    // Candidates are anything not yet selected, not excluded, and dependencies satisfied
+    // Candidates are anything not yet selected and not excluded
     let candidates: Vec<&SkillSlice> = slices
         .iter()
         .filter(|slice| !selected_ids.contains(&slice.id))
@@ -654,37 +911,18 @@ fn fill_from_candidates(
         return;
     }
 
-    let ranked = rank_by_density(
+    celf_select_from_candidates(
         &candidates,
-        &group_counts,
+        selected,
+        selected_ids,
+        &mut group_counts,
+        &mut remaining,
         &constraints.recent_slice_ids,
         mode,
         constraints.contract.as_ref(),
+        max_per_group,
+        excluded,
     );
-
-    for slice in ranked {
-        if slice.token_estimate > remaining {
-            continue;
-        }
-        if !deps_satisfied(slice, selected_ids) {
-            continue;
-        }
-        if !can_add_slice(slice, excluded, &group_counts, max_per_group) {
-            continue;
-        }
-
-        selected_ids.insert(slice.id.clone());
-        selected.push(slice.clone());
-        remaining -= slice.token_estimate;
-        add_group_count(&mut group_counts, slice);
-    }
-}
-
-fn collect_mandatory_ids(slices: &[SkillSlice], constraints: &PackConstraints) -> HashSet<String> {
-    collect_mandatory_slices(slices, constraints)
-        .into_iter()
-        .map(|slice| slice.id)
-        .collect()
 }
 
 #[cfg(test)]
@@ -866,6 +1104,165 @@ mod tests {
     }
 
     #[test]
+    fn test_zero_budget_still_enforces_mandatory_content() {
+        let slices = vec![make_slice("policy-1", SliceType::Policy, 1, 1.0, "policy")];
+        let mut constraints = PackConstraints::new(0, 2);
+        let empty = ConstrainedPacker
+            .pack(&slices, &constraints, PackMode::Balanced)
+            .unwrap();
+        assert!(empty.slices.is_empty());
+        constraints
+            .mandatory_slices
+            .push(MandatorySlice::ByPredicate(MandatoryPredicate::Always));
+        assert!(matches!(
+            ConstrainedPacker.pack(&slices, &constraints, PackMode::Balanced),
+            Err(PackError::MandatorySliceOmitted {
+                available_tokens: 0,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn test_required_coverage_fails_when_missing_excluded_or_over_budget() {
+        let command = make_slice("cmd", SliceType::Command, 20, 0.5, "commands");
+        for (slices, budget, excluded) in [
+            (vec![], 100, vec![]),
+            (vec![command.clone()], 0, vec![]),
+            (vec![command.clone()], 19, vec![]),
+            (vec![command], 100, vec!["commands".to_string()]),
+        ] {
+            let mut constraints = PackConstraints::new(budget, 2);
+            constraints.required_coverage.push(CoverageQuota {
+                group: "commands".into(),
+                min_count: 1,
+            });
+            constraints.excluded_groups = excluded;
+            assert!(matches!(
+                ConstrainedPacker.pack(&slices, &constraints, PackMode::Balanced),
+                Err(PackError::UnsatisfiedCoverage { group, .. }) if group == "commands"
+            ));
+        }
+    }
+
+    #[test]
+    fn test_coverage_reserves_prerequisites_before_optional_overview() {
+        let overview = make_slice("overview", SliceType::Overview, 20, 1.0, "overview");
+        let base = make_slice("base", SliceType::Rule, 10, 0.1, "rules");
+        let mut command = make_slice("cmd", SliceType::Command, 10, 0.1, "commands");
+        command.requires.push("base".into());
+        let mut constraints = PackConstraints::new(20, 2);
+        constraints.required_coverage.push(CoverageQuota {
+            group: "commands".into(),
+            min_count: 1,
+        });
+        let packed = ConstrainedPacker
+            .pack(
+                &[overview, command, base],
+                &constraints,
+                PackMode::UtilityFirst,
+            )
+            .unwrap();
+        let ids: Vec<_> = packed
+            .slices
+            .iter()
+            .map(|slice| slice.id.as_str())
+            .collect();
+        assert_eq!(ids, ["base", "cmd"]);
+        assert_eq!(packed.total_tokens, 20);
+        assert!(packed.coverage_satisfied);
+    }
+
+    #[test]
+    fn test_utility_improvement_preserves_required_coverage() {
+        let required = make_slice("required", SliceType::Command, 20, 0.1, "commands");
+        let attractive = make_slice("attractive", SliceType::Rule, 20, 100.0, "rules");
+        let mut constraints = PackConstraints::new(20, 2);
+        constraints.required_coverage.push(CoverageQuota {
+            group: "commands".into(),
+            min_count: 1,
+        });
+        let packed = ConstrainedPacker
+            .pack(
+                &[required, attractive],
+                &constraints,
+                PackMode::UtilityFirst,
+            )
+            .unwrap();
+        assert_eq!(packed.slices.len(), 1);
+        assert_eq!(packed.slices[0].id, "required");
+        assert!(packed.coverage_satisfied);
+    }
+
+    #[test]
+    fn test_contract_mandatory_ids_cannot_be_silently_omitted() {
+        let mut constraints = PackConstraints::new(10, 2);
+        constraints.fail_on_mandatory_omission = false;
+        constraints.contract = Some(PackContract {
+            id: "safety".into(),
+            description: "Require a specific safety policy".into(),
+            required_groups: vec![],
+            mandatory_slices: vec!["policy-1".into()],
+            max_per_group: None,
+            group_weights: None,
+            tag_weights: None,
+        });
+        assert!(matches!(
+            ConstrainedPacker.pack(&[], &constraints, PackMode::Balanced),
+            Err(PackError::MissingMandatorySlice { .. })
+        ));
+        let slices = [make_slice("policy-1", SliceType::Policy, 20, 1.0, "policy")];
+        assert!(matches!(
+            ConstrainedPacker.pack(&slices, &constraints, PackMode::Balanced),
+            Err(PackError::MandatorySliceOmitted { .. })
+        ));
+    }
+
+    #[test]
+    fn test_mandatory_dependencies_reject_missing_cycles_and_exclusions() {
+        let mut policy = make_slice("policy", SliceType::Policy, 10, 0.9, "policy");
+        policy.requires.push("base".into());
+        let mut constraints = PackConstraints::new(100, 2);
+        constraints
+            .mandatory_slices
+            .push(MandatorySlice::ById("policy".into()));
+        assert!(matches!(
+            ConstrainedPacker.pack(&[policy.clone()], &constraints, PackMode::Balanced),
+            Err(PackError::MissingDependency { dependency_id, .. }) if dependency_id == "base"
+        ));
+        let mut base = make_slice("base", SliceType::Rule, 10, 0.1, "rules");
+        base.requires.push("policy".into());
+        assert!(matches!(
+            ConstrainedPacker.pack(
+                &[policy.clone(), base.clone()],
+                &constraints,
+                PackMode::Balanced
+            ),
+            Err(PackError::DependencyCycle { .. })
+        ));
+        base.requires.clear();
+        constraints.excluded_groups.push("rules".into());
+        assert!(matches!(
+            ConstrainedPacker.pack(&[policy, base], &constraints, PackMode::Balanced),
+            Err(PackError::ExcludedMandatorySlice { slice_id }) if slice_id == "base"
+        ));
+    }
+
+    #[test]
+    fn test_required_group_limit_conflicts_are_explicit() {
+        let slices = [make_slice("rule", SliceType::Rule, 10, 0.5, "rules")];
+        let mut constraints = PackConstraints::new(100, 0);
+        constraints.required_coverage.push(CoverageQuota {
+            group: "rules".into(),
+            min_count: 1,
+        });
+        assert!(matches!(
+            ConstrainedPacker.pack(&slices, &constraints, PackMode::Balanced),
+            Err(PackError::GroupLimitExceeded { maximum: 0, .. })
+        ));
+    }
+
+    #[test]
     fn test_optimization_local_minimum_trap() {
         // Budget 100
         // Slices:
@@ -960,5 +1357,46 @@ mod tests {
             !result.slices.iter().any(|s| s.id == "A"),
             "A should be removed"
         );
+    }
+
+    #[test]
+    fn test_celf_submodular_group_diminishing_returns() {
+        // Without CELF lazy re-evaluation:
+        // rule-1 (0.9) and rule-2 (0.85) in group "rules" would both be ranked ahead of cmd-1 (0.75)
+        // in group "commands" because group_counts["rules"] == 0 at initial ranking time.
+        // With CELF: after rule-1 is selected, rule-2's marginal density becomes 0.85 * 0.8 / 10 = 0.068,
+        // which is lower than cmd-1's 0.75 / 10 = 0.075.
+        let mut constraints = PackConstraints::new(20, 3);
+        constraints.max_improvement_passes = 0;
+        let slices = vec![
+            make_slice("rule-1", SliceType::Rule, 10, 0.9, "rules"),
+            make_slice("rule-2", SliceType::Rule, 10, 0.85, "rules"),
+            make_slice("cmd-1", SliceType::Command, 10, 0.75, "commands"),
+        ];
+        let packer = ConstrainedPacker;
+        let result = packer
+            .pack(&slices, &constraints, PackMode::UtilityFirst)
+            .unwrap();
+        let ids: Vec<String> = result.slices.into_iter().map(|s| s.id).collect();
+        assert_eq!(ids, vec!["rule-1".to_string(), "cmd-1".to_string()]);
+    }
+
+    #[test]
+    fn test_transitive_mandatory_requires_closure() {
+        let base = make_slice("base-rule", SliceType::Rule, 10, 0.5, "rules");
+        let mut policy = make_slice("policy-1", SliceType::Policy, 10, 0.2, "policy");
+        policy.requires = vec!["base-rule".to_string()];
+        let slices = vec![policy, base];
+
+        let mut constraints = PackConstraints::new(25, 2);
+        constraints
+            .mandatory_slices
+            .push(MandatorySlice::ByPredicate(MandatoryPredicate::Always));
+        let packer = ConstrainedPacker;
+        let result = packer
+            .pack(&slices, &constraints, PackMode::UtilityFirst)
+            .unwrap();
+        let ids: Vec<String> = result.slices.into_iter().map(|s| s.id).collect();
+        assert_eq!(ids, vec!["base-rule".to_string(), "policy-1".to_string()]);
     }
 }

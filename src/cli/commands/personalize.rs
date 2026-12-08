@@ -166,12 +166,19 @@ fn run_extract(ctx: &AppContext, args: &ExtractArgs) -> Result<()> {
     let style = extract_style_from_sessions(&cass, &sessions)?;
 
     // Save or output the style profile
-    let output_path = args.output.clone().unwrap_or_else(|| {
-        let config_dir = dirs::config_dir()
-            .unwrap_or_else(|| std::path::PathBuf::from("."))
-            .join("ms");
-        config_dir.join("style.json").to_string_lossy().to_string()
-    });
+    let output_path = args
+        .output
+        .clone()
+        .unwrap_or_else(|| ctx.ms_root.join("style.json").to_string_lossy().to_string());
+
+    // Always persist the extracted style profile to disk
+    let json = serde_json::to_string_pretty(&style)?;
+    if let Some(parent) = std::path::Path::new(&output_path).parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    std::fs::write(&output_path, &json)?;
 
     if ctx.output_format != OutputFormat::Human {
         let output = serde_json::json!({
@@ -182,13 +189,6 @@ fn run_extract(ctx: &AppContext, args: &ExtractArgs) -> Result<()> {
         });
         println!("{}", serde_json::to_string_pretty(&output)?);
     } else {
-        // Save to file
-        let json = serde_json::to_string_pretty(&style)?;
-        if let Some(parent) = std::path::Path::new(&output_path).parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(&output_path, &json)?;
-
         println!(
             "{} Style profile extracted from {} sessions",
             "✓".green(),
@@ -233,6 +233,18 @@ fn load_style_profile(ctx: &AppContext, path: Option<&str>) -> Result<StyleProfi
         return Ok(style);
     }
 
+    // Try ms_root/style.json first, then fallback to config_dir/ms/style.json
+    let ms_root_style = ctx.ms_root.join("style.json");
+    if ms_root_style.exists() {
+        let content = std::fs::read_to_string(&ms_root_style).map_err(|e| {
+            crate::error::MsError::Config(format!("failed to read style profile: {e}"))
+        })?;
+        let style: StyleProfile = serde_json::from_str(&content).map_err(|e| {
+            crate::error::MsError::Config(format!("failed to parse style profile: {e}"))
+        })?;
+        return Ok(style);
+    }
+
     // Try default path
     let default_path = dirs::config_dir()
         .unwrap_or_else(|| std::path::PathBuf::from("."))
@@ -268,7 +280,7 @@ fn extract_style_from_sessions(
 
     // Collect code samples from sessions
     for session_match in sessions.iter().take(10) {
-        if let Ok(session) = cass.get_session(&session_match.session_id) {
+        if let Ok(session) = cass.get_session(&session_match.path) {
             for msg in &session.messages {
                 // Look for code blocks in assistant messages
                 if msg.role == "assistant" {
@@ -283,6 +295,14 @@ fn extract_style_from_sessions(
         style.naming = analyze_naming_conventions(&code_samples);
         style.patterns = analyze_code_patterns(&code_samples);
         style.comment_style = analyze_comment_style(&code_samples);
+        style.language_prefs.insert(
+            "default".to_string(),
+            crate::dedup::LanguagePrefs {
+                error_handling: style.patterns.first().map(|p| p.name.clone()),
+                async_patterns: None,
+                test_framework: None,
+            },
+        );
     }
 
     Ok(style)
@@ -331,11 +351,30 @@ fn analyze_naming_conventions(samples: &[String]) -> NamingConvention {
         }
     }
 
+    let mut pascal_count = 0usize;
+    let mut kebab_count = 0usize;
+    for sample in samples {
+        for word in sample.split_whitespace() {
+            if word.chars().next().is_some_and(char::is_uppercase)
+                && word.contains(char::is_lowercase)
+            {
+                pascal_count += 1;
+            }
+            if word.contains('-') && !word.starts_with('-') {
+                kebab_count += 1;
+            }
+        }
+    }
+
     NamingConvention {
         variable_case: if snake_count > camel_count * 2 {
             CaseStyle::SnakeCase
         } else if camel_count > snake_count * 2 {
             CaseStyle::CamelCase
+        } else if pascal_count > (snake_count + camel_count) * 2 {
+            CaseStyle::PascalCase
+        } else if kebab_count > (snake_count + camel_count) * 2 {
+            CaseStyle::KebabCase
         } else {
             CaseStyle::SnakeCase // Default to snake_case
         },
@@ -397,10 +436,16 @@ fn analyze_comment_style(samples: &[String]) -> CommentStyle {
 
     let doc_comment_count = all_code.matches("///").count() + all_code.matches("//!").count();
     let todo_count = all_code.matches("TODO").count() + all_code.matches("FIXME").count();
+    let block_comment_count = all_code.matches("/*").count();
+    let slash_comment_count = all_code.matches("//").count();
 
     CommentStyle {
         use_doc_comments: doc_comment_count > 2,
-        inline_style: crate::dedup::InlineCommentStyle::DoubleSlash,
+        inline_style: if block_comment_count > slash_comment_count {
+            crate::dedup::InlineCommentStyle::BlockComment
+        } else {
+            crate::dedup::InlineCommentStyle::DoubleSlash
+        },
         use_todo_markers: todo_count > 0,
     }
 }

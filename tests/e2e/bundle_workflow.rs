@@ -394,6 +394,1700 @@ Content for reinstall testing.
     fixture.assert_success(&output, "bundle list");
     println!("[BUNDLE] List output: {:?}", output.stdout);
 
+    let bundle = bundle_path.to_str().unwrap();
+    let installed = fixture.run_ms(&["--robot", "bundle", "install", bundle]);
+    fixture.assert_success(&installed, "initial install before force reinstall");
+    let canonical = fixture
+        .ms_root
+        .join("archive/skills/by-id/reinstall-skill/SKILL.md");
+    let before = std::fs::read(&canonical)?;
+    let registry = fixture
+        .ms_root
+        .join("archive/bundles/installed_bundles.json");
+    let before_registry = std::fs::read(&registry)?;
+    let installed_source = fixture.ms_root.join("archive/reinstall-skill");
+    let before_source = std::fs::read(installed_source.join("SKILL.md"))?;
+    let original_bundle = std::fs::read(&bundle_path)?;
+    let mut corrupted = original_bundle.clone();
+    *corrupted.last_mut().unwrap() ^= 1;
+    std::fs::write(&bundle_path, corrupted)?;
+    let rejected = fixture.run_ms(&["--robot", "bundle", "install", bundle, "--force"]);
+    assert!(
+        !rejected.success,
+        "an invalid forced replacement must fail verification"
+    );
+    assert_eq!(std::fs::read(&canonical)?, before);
+    assert_eq!(std::fs::read(&registry)?, before_registry);
+    assert!(
+        fixture
+            .ms_root
+            .join("archive/reinstall-skill/SKILL.md")
+            .exists()
+    );
+
+    // Transport checksums alone do not establish that the replacement is a
+    // valid skill. Reject a well-framed package with a broken canonical sidecar
+    // before touching either its installed source or published generation.
+    let mut manifest = ms::bundler::package::BundlePackage::from_bytes(&original_bundle)?.manifest;
+    manifest.checksum = None;
+    for skill in &mut manifest.skills {
+        skill.hash = None;
+    }
+    let invalid = ms::bundler::package::BundlePackage::build_from_files(
+        manifest,
+        &std::collections::HashMap::from([(
+            "reinstall-skill".to_string(),
+            vec![
+                ("SKILL.md".into(), before_source.clone()),
+                (
+                    "skill.spec.json".into(),
+                    b"{ broken canonical spec".to_vec(),
+                ),
+            ],
+        )]),
+    )?;
+    invalid.verify()?;
+    std::fs::write(&bundle_path, invalid.to_bytes()?)?;
+    let rejected = fixture.run_ms(&["--robot", "bundle", "install", bundle, "--force"]);
+    assert!(
+        !rejected.success,
+        "an invalid canonical replacement must fail"
+    );
+    assert_eq!(std::fs::read(&canonical)?, before);
+    assert_eq!(std::fs::read(&registry)?, before_registry);
+    assert_eq!(
+        std::fs::read(installed_source.join("SKILL.md"))?,
+        before_source
+    );
+    assert!(!installed_source.join("skill.spec.json").exists());
+
+    std::fs::write(&bundle_path, original_bundle)?;
+    let reinstalled = fixture.run_ms(&["--robot", "bundle", "install", bundle, "--force"]);
+    fixture.assert_success(&reinstalled, "force reinstall a source-directory bundle");
+    let loaded = fixture.run_ms(&["--robot", "load", "reinstall-skill", "--complete"]);
+    fixture.assert_success(&loaded, "load reinstalled canonical package");
+
     fixture.generate_report();
+    Ok(())
+}
+
+/// A mistyped `--layer` stops the install before anything reaches the archive.
+#[test]
+fn test_bundle_install_refuses_an_unknown_layer() -> Result<()> {
+    let mut fixture = E2EFixture::new("bundle_unknown_layer");
+    let output = fixture.init();
+    fixture.assert_success(&output, "init");
+    fixture.create_skill(
+        "layer-skill",
+        "---\nname: Layer Skill\ndescription: Notes for the layer test\n---\n\n# Layer Skill\n\nBody.\n",
+    )?;
+
+    let bundle_path = fixture.root.join("layer-bundle.msb");
+    let skills_dir = fixture.skills_dirs.get("project").unwrap().clone();
+    let output = fixture.run_ms(&[
+        "--robot",
+        "bundle",
+        "create",
+        "layer-bundle",
+        "--from-dir",
+        skills_dir.to_str().unwrap(),
+        "--output",
+        bundle_path.to_str().unwrap(),
+    ]);
+    fixture.assert_success(&output, "bundle create");
+    // A `--from-dir` bundle installs under its own relative path.
+    let installed = fixture.ms_root.join("archive/layer-skill");
+
+    let bundle = bundle_path.to_str().unwrap();
+    let output = fixture.run_ms(&["--robot", "bundle", "install", bundle, "--layer", "projct"]);
+    assert!(
+        !installed.exists(),
+        "a mistyped layer must not install anything"
+    );
+    assert!(!output.success, "the install must fail: {}", output.stdout);
+    let message = output.json()["message"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    assert!(message.contains("unknown layer: projct"), "{message}");
+
+    let output = fixture.run_ms(&["--robot", "bundle", "install", bundle, "--layer", "project"]);
+    fixture.assert_success(&output, "install with a real layer");
+    assert!(installed.exists(), "the real layer must still install");
+
+    fixture.generate_report();
+    Ok(())
+}
+
+#[test]
+fn test_archive_bundle_preserves_companions_evidence_and_publishes_updates() -> Result<()> {
+    use ms::core::{
+        BlockType, EvidenceCoverage, EvidenceLevel, EvidenceRef, SkillBlock, SkillEvidenceIndex,
+        SkillSection, SkillSpec,
+    };
+    use sha2::{Digest, Sha256};
+
+    let mut producer = E2EFixture::new("bundle_complete_producer");
+    let initialized = producer.init();
+    producer.assert_success(&initialized, "initialize bundle producer");
+    let mut spec = SkillSpec::new("portable-procedure", "Portable Procedure");
+    spec.metadata.description = "A complete skill package with retained provenance".into();
+    spec.sections.push(SkillSection {
+        id: "rules".into(),
+        title: "Rules".into(),
+        blocks: vec![SkillBlock {
+            id: "stable-source-rule".into(),
+            block_type: BlockType::Rule,
+            content: "cobaltbaseline: verify the deployment prerequisites.".into(),
+        }],
+    });
+    producer.create_skill(
+        &spec.metadata.id,
+        &ms::core::spec_lens::compile_markdown(&spec),
+    )?;
+    let package = producer.skills_dirs["project"].join(&spec.metadata.id);
+    std::fs::write(
+        package.join("skill.spec.json"),
+        serde_json::to_vec_pretty(&spec)?,
+    )?;
+    let excerpt = "Verify the deployment prerequisites.";
+    let evidence = SkillEvidenceIndex {
+        rules: std::collections::BTreeMap::from([(
+            "stable-source-rule".into(),
+            vec![EvidenceRef {
+                session_id: "original-session".into(),
+                message_range: (2, 4),
+                snippet_hash: hex::encode(Sha256::digest(excerpt.as_bytes())),
+                level: EvidenceLevel::Excerpt,
+                excerpt: Some(excerpt.into()),
+                confidence: 0.9,
+            }],
+        )]),
+        coverage: EvidenceCoverage {
+            total_rules: 1,
+            rules_with_evidence: 1,
+            avg_confidence: 0.9,
+        },
+    };
+    std::fs::write(
+        package.join("evidence.json"),
+        serde_json::to_vec_pretty(&evidence)?,
+    )?;
+    for directory in ["scripts/nested", "references", "assets"] {
+        std::fs::create_dir_all(package.join(directory))?;
+    }
+    let first_script = "#!/bin/sh\necho FIRST_SCRIPT_PAYLOAD\n";
+    std::fs::write(package.join("scripts/nested/verify.sh"), first_script)?;
+    std::fs::write(
+        package.join("references/retired.md"),
+        "Reference that will be retired",
+    )?;
+    std::fs::write(package.join("assets/data.bin"), [0u8, 255, 128, 10])?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(
+            package.join("scripts/nested/verify.sh"),
+            std::fs::Permissions::from_mode(0o755),
+        )?;
+    }
+    let indexed = producer.run_ms(&["--robot", "index"]);
+    producer.assert_success(&indexed, "index canonical package with companions");
+    let original = producer.run_ms(&[
+        "--robot",
+        "load",
+        "portable-procedure",
+        "--complete",
+        "--no-track",
+    ]);
+    producer.assert_success(&original, "load original complete package");
+    let original = original.json();
+
+    let source_away = producer.root.join("source-away");
+    std::fs::rename(&package, &source_away)?;
+    let producer_archive = producer
+        .ms_root
+        .join("archive/skills/by-id/portable-procedure");
+    std::fs::write(producer_archive.join("SKILL.md"), "UNCOMMITTED WRONG BODY")?;
+    std::fs::write(producer_archive.join("skill.spec.json"), "[]")?;
+    std::fs::write(
+        producer_archive.join("assets.json"),
+        "broken working snapshot",
+    )?;
+    let bundle_path = producer.root.join("portable.msb");
+    let bundled = producer.run_ms(&[
+        "--robot",
+        "bundle",
+        "create",
+        "portable-bundle",
+        "--skills",
+        "portable-procedure",
+        "--bundle-version",
+        "1.0.0",
+        "--output",
+        bundle_path.to_str().unwrap(),
+    ]);
+    producer.assert_success(
+        &bundled,
+        "export committed package without source or clean worktree",
+    );
+
+    let mut consumer = E2EFixture::new("bundle_complete_consumer");
+    let initialized = consumer.init();
+    consumer.assert_success(&initialized, "initialize bundle consumer");
+    let installed = consumer.run_ms(&[
+        "--robot",
+        "bundle",
+        "install",
+        bundle_path.to_str().unwrap(),
+        "--layer",
+        "user",
+    ]);
+    consumer.assert_success(&installed, "install complete archived package");
+    let conflicts = consumer.run_ms(&[
+        "--robot",
+        "bundle",
+        "conflicts",
+        "--bundle",
+        "portable-bundle",
+        "--modified-only",
+    ]);
+    consumer.assert_success(&conflicts, "check fresh archive-layout install");
+    assert_eq!(conflicts.json()["total_modified"], 0);
+    let imported = consumer.run_ms(&[
+        "--robot",
+        "load",
+        "portable-procedure",
+        "--complete",
+        "--no-track",
+    ]);
+    consumer.assert_success(&imported, "load complete imported package");
+    let imported = imported.json();
+    assert_eq!(imported["data"]["assets"], original["data"]["assets"]);
+    assert!(
+        imported["data"]["content"]
+            .as_str()
+            .unwrap()
+            .contains("cobaltbaseline")
+    );
+    let consumer_archive = consumer
+        .ms_root
+        .join("archive/skills/by-id/portable-procedure");
+    assert_eq!(
+        std::fs::read_to_string(consumer_archive.join("scripts/nested/verify.sh"))?,
+        first_script
+    );
+    assert_eq!(
+        std::fs::read(consumer_archive.join("assets/data.bin"))?,
+        [0u8, 255, 128, 10]
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_ne!(
+            std::fs::metadata(consumer_archive.join("scripts/nested/verify.sh"))?
+                .permissions()
+                .mode()
+                & 0o111,
+            0
+        );
+    }
+    let imported_spec: SkillSpec =
+        serde_json::from_slice(&std::fs::read(consumer_archive.join("skill.spec.json"))?)?;
+    assert_eq!(imported_spec.sections[0].blocks[0].id, "stable-source-rule");
+    let imported_evidence: SkillEvidenceIndex =
+        serde_json::from_slice(&std::fs::read(consumer_archive.join("evidence.json"))?)?;
+    assert_eq!(
+        imported_evidence.rules["stable-source-rule"][0].session_id,
+        "original-session"
+    );
+
+    // Publish a new generation at the same bundle source. Update must refresh
+    // both canonical loads and search, while an omitted companion stays retired.
+    std::fs::rename(&source_away, &package)?;
+    spec.metadata.version = "2.0.0".into();
+    spec.sections[0].blocks[0].content =
+        "ultravioletprotocol: verify the new deployment protocol.".into();
+    std::fs::write(
+        package.join("SKILL.md"),
+        ms::core::spec_lens::compile_markdown(&spec),
+    )?;
+    std::fs::write(
+        package.join("skill.spec.json"),
+        serde_json::to_vec_pretty(&spec)?,
+    )?;
+    std::fs::write(
+        package.join("scripts/nested/verify.sh"),
+        "#!/bin/sh\necho SECOND_SCRIPT_PAYLOAD\n",
+    )?;
+    std::fs::rename(
+        package.join("references/retired.md"),
+        producer.root.join("retired-reference.md"),
+    )?;
+    let indexed = producer.run_ms(&["--robot", "index"]);
+    producer.assert_success(&indexed, "index replacement package");
+    std::fs::rename(&bundle_path, producer.root.join("portable-v1.msb"))?;
+    let bundled = producer.run_ms(&[
+        "--robot",
+        "bundle",
+        "create",
+        "portable-bundle",
+        "--skills",
+        "portable-procedure",
+        "--bundle-version",
+        "2.0.0",
+        "--output",
+        bundle_path.to_str().unwrap(),
+    ]);
+    producer.assert_success(&bundled, "publish replacement bundle");
+    let updated = consumer.run_ms(&["--robot", "bundle", "update", "portable-bundle"]);
+    consumer.assert_success(&updated, "apply bundle update");
+    assert_eq!(
+        updated.json()["updates"][0]["applied"],
+        true,
+        "{}",
+        updated.stdout
+    );
+    let loaded = consumer.run_ms(&[
+        "--robot",
+        "load",
+        "portable-procedure",
+        "--complete",
+        "--no-track",
+    ]);
+    consumer.assert_success(&loaded, "load updated package without separate indexing");
+    let loaded = loaded.json();
+    assert_eq!(loaded["data"]["frontmatter"]["version"], "2.0.0");
+    assert!(
+        loaded["data"]["content"]
+            .as_str()
+            .unwrap()
+            .contains("ultravioletprotocol")
+    );
+    let assets = loaded["data"]["assets"].as_array().unwrap();
+    assert_eq!(assets.len(), 2);
+    assert!(
+        assets
+            .iter()
+            .all(|asset| asset["path"] != "references/retired.md")
+    );
+    assert!(assets.iter().any(|asset| {
+        asset["content"]
+            .as_str()
+            .is_some_and(|content| content.contains("SECOND_SCRIPT_PAYLOAD"))
+    }));
+    let searched = consumer.run_ms(&["--robot", "search", "ultravioletprotocol"]);
+    consumer.assert_success(&searched, "search updated bundle instructions");
+    assert!(searched.stdout.contains("portable-procedure"));
+    let shown = consumer.run_ms(&["--robot", "show", "portable-procedure"]);
+    consumer.assert_success(&shown, "inspect retained installation layer");
+    assert_eq!(shown.json()["skill"]["layer"], "user");
+    Ok(())
+}
+
+#[test]
+fn selective_install_and_update_keep_the_requested_skills() -> Result<()> {
+    let mut fixture = E2EFixture::new("selective_bundle_update");
+    let initialized = fixture.init();
+    fixture.assert_success(&initialized, "init");
+    for name in ["chosen", "skipped"] {
+        fixture.create_skill(
+            name,
+            &format!("---\nname: {name}\ndescription: Test {name}\n---\n\n# {name}\n"),
+        )?;
+    }
+    let dir = fixture.skills_dirs.get("project").unwrap().clone();
+    for folder in ["left", "right"] {
+        let nested = dir.join("chosen").join(folder);
+        std::fs::create_dir_all(&nested)?;
+        std::fs::write(nested.join("notes.txt"), b"upstream")?;
+    }
+    let make_bundle = |fixture: &mut E2EFixture, version: &str, path: &str| {
+        fixture.run_ms(&[
+            "--robot",
+            "bundle",
+            "create",
+            "selection",
+            "--from-dir",
+            dir.to_str().unwrap(),
+            "--bundle-version",
+            version,
+            "--output",
+            path,
+        ])
+    };
+    let path = fixture.root.join("selection.msb");
+    let replacement = fixture.root.join("replacement.msb");
+    let bundle = path.to_str().unwrap();
+    let created = make_bundle(&mut fixture, "1.0.0", bundle);
+    fixture.assert_success(&created, "create bundle");
+    let missing = fixture.run_ms(&["--robot", "install", bundle, "--skills", "missing"]);
+    assert!(!missing.success);
+    let installed = fixture.run_ms(&["--robot", "install", bundle, "--skills", "chosen"]);
+    fixture.assert_success(&installed, "install selected skill");
+    let installed_source = fixture.ms_root.join("archive/chosen/SKILL.md");
+    let pristine = std::fs::read(&installed_source)?;
+    std::fs::write(&installed_source, b"Local edits")?;
+    let status = fixture.run_ms(&[
+        "--robot",
+        "bundle",
+        "conflicts",
+        "--bundle",
+        "selection",
+        "--modified-only",
+    ]);
+    fixture.assert_success(&status, "inspect installed source-directory package");
+    assert_eq!(status.json()["skills"][0]["summary"]["modified"], 1);
+    let updated = make_bundle(&mut fixture, "2.0.0", replacement.to_str().unwrap());
+    fixture.assert_success(&updated, "create update");
+    std::fs::copy(replacement, &path)?;
+    let preview = fixture.run_ms(&["--robot", "bundle", "update", "selection", "--dry-run"]);
+    fixture.assert_success(&preview, "preview the update with local edits");
+    assert_eq!(preview.json()["updates"][0]["applied"], false);
+    assert_eq!(preview.json()["updates"][0]["conflicts"][0]["modified"], 1);
+    let held = fixture.run_ms(&["--robot", "bundle", "update", "selection"]);
+    fixture.assert_success(&held, "report local edits on first update");
+    assert_eq!(
+        held.json()["updates"][0]["skipped_reason"],
+        "conflicts_detected"
+    );
+    assert_eq!(
+        held.json()["updates"][0]["conflicts"][0]["modified_files"][0],
+        "SKILL.md"
+    );
+    assert_eq!(std::fs::read(&installed_source)?, b"Local edits");
+    // A forced update must fail before writing when backup storage is unavailable.
+    let backup_root = fixture.ms_root.join("archive/bundles/backups");
+    std::fs::write(&backup_root, b"occupied")?;
+    let forced = fixture.run_ms(&["--robot", "bundle", "update", "selection", "--force"]);
+    assert!(!forced.success);
+    assert_eq!(std::fs::read(&installed_source)?, b"Local edits");
+    // Retry the same generation with working backup storage. Edits with
+    // equal basenames in different directories must both be recoverable.
+    std::fs::rename(&backup_root, fixture.root.join("occupied"))?;
+    let chosen = installed_source.parent().unwrap();
+    for folder in ["left", "right"] {
+        std::fs::write(chosen.join(folder).join("notes.txt"), folder.as_bytes())?;
+    }
+    let update = fixture.run_ms(&["--robot", "bundle", "update", "selection", "--force"]);
+    fixture.assert_success(&update, "apply update");
+    assert_eq!(update.json()["updates"][0]["applied"], true);
+    assert_eq!(std::fs::read(&installed_source)?, pristine);
+    let mut saved = Vec::new();
+    for entry in walkdir::WalkDir::new(&backup_root) {
+        let entry = entry.unwrap();
+        if entry.file_type().is_file() {
+            saved.push(std::fs::read(entry.path())?);
+        }
+    }
+    saved.sort();
+    assert_eq!(
+        saved,
+        [b"Local edits".to_vec(), b"left".to_vec(), b"right".to_vec()]
+    );
+    for folder in ["left", "right"] {
+        assert_eq!(
+            std::fs::read(chosen.join(folder).join("notes.txt"))?,
+            b"upstream"
+        );
+    }
+    let archive = fixture.ms_root.join("archive");
+    assert!(archive.join("skills/by-id/chosen/SKILL.md").exists());
+    assert!(!archive.join("skills/by-id/skipped").exists());
+    assert!(!archive.join("skipped").exists());
+    Ok(())
+}
+
+fn bundle_dependency(
+    id: &str,
+    version: &str,
+    source: Option<&str>,
+    optional: bool,
+) -> ms::bundler::BundleDependency {
+    ms::bundler::BundleDependency {
+        id: id.into(),
+        version: version.into(),
+        optional,
+        source: source.map(str::to_string),
+    }
+}
+
+fn write_dependency_bundle(
+    directory: &std::path::Path,
+    bundle_id: &str,
+    version: &str,
+    skill_id: &str,
+    extends: Option<&str>,
+    dependencies: Vec<ms::bundler::BundleDependency>,
+) -> Result<std::path::PathBuf> {
+    write_dependency_bundle_at(
+        directory,
+        bundle_id,
+        version,
+        skill_id,
+        extends,
+        dependencies,
+        &std::path::PathBuf::from(format!("skills/by-id/{skill_id}")),
+    )
+}
+
+fn write_dependency_bundle_at(
+    directory: &std::path::Path,
+    bundle_id: &str,
+    version: &str,
+    skill_id: &str,
+    extends: Option<&str>,
+    dependencies: Vec<ms::bundler::BundleDependency>,
+    target: &std::path::Path,
+) -> Result<std::path::PathBuf> {
+    use ms::bundler::{BundleInfo, BundleManifest, BundlePackage, BundledSkill};
+    use ms::core::{BlockType, SkillBlock, SkillSection, SkillSpec};
+
+    std::fs::create_dir_all(directory)?;
+    let mut spec = SkillSpec::new(skill_id, skill_id);
+    spec.metadata.version = version.into();
+    spec.metadata.description = format!("Instructions from bundle {bundle_id}");
+    spec.extends = extends.map(str::to_string);
+    spec.sections.push(SkillSection {
+        id: format!("{skill_id}-rules"),
+        title: "Rules".into(),
+        blocks: vec![SkillBlock {
+            id: format!("{skill_id}-instruction"),
+            block_type: BlockType::Rule,
+            content: format!("Follow the durable instructions from {skill_id}."),
+        }],
+    });
+    let manifest = BundleManifest {
+        bundle: BundleInfo {
+            id: bundle_id.into(),
+            name: bundle_id.into(),
+            version: version.into(),
+            description: None,
+            authors: Vec::new(),
+            license: None,
+            repository: None,
+            keywords: Vec::new(),
+            ms_version: None,
+        },
+        skills: vec![BundledSkill {
+            name: skill_id.into(),
+            path: target.to_path_buf(),
+            version: Some(version.into()),
+            hash: None,
+            optional: false,
+        }],
+        dependencies,
+        checksum: None,
+        signatures: Vec::new(),
+    };
+    let files = std::collections::HashMap::from([(
+        skill_id.into(),
+        vec![
+            (
+                std::path::PathBuf::from("SKILL.md"),
+                ms::core::spec_lens::compile_markdown(&spec).into_bytes(),
+            ),
+            (
+                std::path::PathBuf::from("skill.spec.json"),
+                serde_json::to_vec_pretty(&spec)?,
+            ),
+        ],
+    )]);
+    let package = BundlePackage::build_from_files(manifest, &files)?;
+    let path = directory.join(format!("{bundle_id}.msb"));
+    std::fs::write(&path, package.to_bytes()?)?;
+    Ok(path)
+}
+
+#[test]
+fn bundle_install_resolves_transitive_dependencies_and_reuses_them_offline() -> Result<()> {
+    let mut fixture = E2EFixture::new("bundle_recursive_dependencies");
+    let initialized = fixture.init();
+    fixture.assert_success(&initialized, "init");
+    let directory = fixture.root.join("distribution");
+    let foundation = write_dependency_bundle(
+        &directory.join("nested"),
+        "foundation",
+        "1.2.0",
+        "foundation-rules",
+        None,
+        vec![],
+    )?;
+    let middle = write_dependency_bundle(
+        &directory,
+        "middle",
+        "1.0.0",
+        "middle-rules",
+        Some("foundation-rules"),
+        vec![bundle_dependency(
+            "foundation",
+            "^1",
+            Some("nested/foundation.msb"),
+            false,
+        )],
+    )?;
+    let root = write_dependency_bundle(
+        &directory,
+        "consumer",
+        "1.0.0",
+        "consumer-rules",
+        Some("middle-rules"),
+        vec![bundle_dependency(
+            "middle",
+            "^1",
+            Some("./middle.msb"),
+            false,
+        )],
+    )?;
+    let installed = fixture.run_ms(&["--robot", "bundle", "install", root.to_str().unwrap()]);
+    fixture.assert_success(&installed, "install transitive dependencies");
+    let report = installed.json();
+    let dependencies = report["dependencies"].as_array().unwrap();
+    assert_eq!(dependencies.len(), 2);
+    assert_eq!(dependencies[0]["bundle_id"], "foundation");
+    assert_eq!(dependencies[1]["bundle_id"], "middle");
+    assert!(
+        dependencies
+            .iter()
+            .all(|dependency| dependency["applied"] == true)
+    );
+
+    let loaded = fixture.run_ms(&[
+        "--robot",
+        "load",
+        "consumer-rules",
+        "--complete",
+        "--no-track",
+    ]);
+    fixture.assert_success(&loaded, "load complete inherited dependency chain");
+    let content = loaded.json()["data"]["content"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(content.contains("durable instructions from foundation-rules"));
+    assert!(content.contains("durable instructions from middle-rules"));
+    assert!(content.contains("durable instructions from consumer-rules"));
+
+    std::fs::rename(&foundation, foundation.with_extension("offline"))?;
+    std::fs::rename(&middle, middle.with_extension("offline"))?;
+    let second = write_dependency_bundle(
+        &directory,
+        "second-consumer",
+        "1.0.0",
+        "second-rules",
+        Some("middle-rules"),
+        vec![
+            bundle_dependency("middle", "^1", None, false),
+            bundle_dependency("optional-tools", "^1", Some("absent.msb"), true),
+        ],
+    )?;
+    let reused = fixture.run_ms(&["--robot", "install", second.to_str().unwrap()]);
+    fixture.assert_success(
+        &reused,
+        "reuse complete dependencies without their source files",
+    );
+    let report = reused.json();
+    let dependencies = report["dependencies"].as_array().unwrap();
+    assert!(dependencies.iter().any(|dependency| {
+        dependency["bundle_id"] == "foundation" && dependency["action"] == "already_installed"
+    }));
+    assert!(dependencies.iter().any(|dependency| {
+        dependency["bundle_id"] == "optional-tools" && dependency["action"] == "skipped_optional"
+    }));
+    let registry = ms::bundler::BundleRegistry::open(&fixture.ms_root.join("archive"))?;
+    assert_eq!(registry.list().count(), 4);
+    assert_eq!(
+        registry.get("consumer").unwrap().dependencies[0].id,
+        "middle"
+    );
+
+    let removed = fixture.run_ms(&[
+        "--robot",
+        "bundle",
+        "remove",
+        "foundation",
+        "--remove-skills",
+        "--force",
+    ]);
+    assert!(
+        !removed.success,
+        "removal must not break installed dependents"
+    );
+    assert!(format!("{}{}", removed.stdout, removed.stderr).contains("required by middle"));
+    assert!(
+        fixture
+            .ms_root
+            .join("archive/skills/by-id/foundation-rules/SKILL.md")
+            .exists()
+    );
+    Ok(())
+}
+
+#[test]
+fn bundle_dependency_preflight_rejects_missing_versions_ids_and_cycles_before_install() -> Result<()>
+{
+    let mut fixture = E2EFixture::new("bundle_dependency_preflight");
+    let initialized = fixture.init();
+    fixture.assert_success(&initialized, "init");
+    let directory = fixture.root.join("packages");
+    write_dependency_bundle(
+        &directory,
+        "foundation",
+        "1.0.0",
+        "foundation-rules",
+        None,
+        vec![],
+    )?;
+    for (case, dependency, expected) in [
+        (
+            "missing",
+            bundle_dependency("missing", "^1", None, false),
+            "has no source",
+        ),
+        (
+            "version",
+            bundle_dependency("foundation", "^2", Some("foundation.msb"), false),
+            "requires ^2",
+        ),
+        (
+            "identity",
+            bundle_dependency("different", "^1", Some("foundation.msb"), false),
+            "id mismatch",
+        ),
+    ] {
+        let root = write_dependency_bundle(
+            &directory,
+            case,
+            "1.0.0",
+            "root-rules",
+            None,
+            vec![dependency],
+        )?;
+        let output = fixture.run_ms(&["--robot", "install", root.to_str().unwrap()]);
+        assert!(
+            !output.success,
+            "invalid dependency unexpectedly installed: {case}"
+        );
+        assert!(format!("{}{}", output.stdout, output.stderr).contains(expected));
+        let registry = ms::bundler::BundleRegistry::open(&fixture.ms_root.join("archive"))?;
+        assert_eq!(
+            registry.list().count(),
+            0,
+            "preflight wrote a registry entry for {case}"
+        );
+        assert!(
+            !fixture
+                .ms_root
+                .join("archive/skills/by-id/root-rules")
+                .exists()
+        );
+        assert!(
+            !fixture
+                .ms_root
+                .join("archive/skills/by-id/foundation-rules")
+                .exists()
+        );
+    }
+
+    write_dependency_bundle(
+        &directory,
+        "cycle-child",
+        "1.0.0",
+        "cycle-child-rules",
+        None,
+        vec![bundle_dependency(
+            "cycle-root",
+            "^1",
+            Some("cycle-root.msb"),
+            false,
+        )],
+    )?;
+    let root = write_dependency_bundle(
+        &directory,
+        "cycle-root",
+        "1.0.0",
+        "cycle-root-rules",
+        None,
+        vec![
+            bundle_dependency("foundation", "^1", Some("foundation.msb"), false),
+            bundle_dependency("cycle-child", "^1", Some("cycle-child.msb"), false),
+        ],
+    )?;
+    let output = fixture.run_ms(&["--robot", "install", root.to_str().unwrap()]);
+    assert!(!output.success);
+    assert!(format!("{}{}", output.stdout, output.stderr).contains("dependency cycle"));
+    let registry = ms::bundler::BundleRegistry::open(&fixture.ms_root.join("archive"))?;
+    assert_eq!(registry.list().count(), 0);
+    assert!(
+        !fixture
+            .ms_root
+            .join("archive/skills/by-id/foundation-rules")
+            .exists()
+    );
+    Ok(())
+}
+
+#[test]
+fn bundle_update_plans_dependencies_without_writing_and_then_installs_them() -> Result<()> {
+    let mut fixture = E2EFixture::new("bundle_dependency_update");
+    let initialized = fixture.init();
+    fixture.assert_success(&initialized, "init");
+    let directory = fixture.root.join("packages");
+    let root = write_dependency_bundle(
+        &directory,
+        "consumer",
+        "1.0.0",
+        "consumer-rules",
+        None,
+        vec![],
+    )?;
+    let installed = fixture.run_ms(&["--robot", "install", root.to_str().unwrap()]);
+    fixture.assert_success(&installed, "install initial bundle");
+    write_dependency_bundle(
+        &directory,
+        "foundation",
+        "1.0.0",
+        "foundation-rules",
+        None,
+        vec![],
+    )?;
+    write_dependency_bundle(
+        &directory,
+        "consumer",
+        "2.0.0",
+        "consumer-rules",
+        Some("foundation-rules"),
+        vec![bundle_dependency(
+            "foundation",
+            "^1",
+            Some("foundation.msb"),
+            false,
+        )],
+    )?;
+    for flag in ["--check", "--dry-run"] {
+        let preview = fixture.run_ms(&["--robot", "bundle", "update", "consumer", flag]);
+        fixture.assert_success(&preview, "preview dependency installation");
+        let report = preview.json();
+        assert_eq!(report["updates"][0]["applied"], false);
+        assert_eq!(
+            report["updates"][0]["dependencies"][0]["bundle_id"],
+            "foundation"
+        );
+        assert_eq!(report["updates"][0]["dependencies"][0]["applied"], false);
+        let registry = ms::bundler::BundleRegistry::open(&fixture.ms_root.join("archive"))?;
+        assert_eq!(registry.get("consumer").unwrap().version, "1.0.0");
+        assert!(registry.get("foundation").is_none());
+        assert!(
+            !fixture
+                .ms_root
+                .join("archive/skills/by-id/foundation-rules")
+                .exists()
+        );
+    }
+    let update = fixture.run_ms(&["--robot", "bundle", "update", "consumer"]);
+    fixture.assert_success(&update, "install dependencies before updating root");
+    assert_eq!(update.json()["updates"][0]["applied"], true);
+    assert_eq!(
+        update.json()["updates"][0]["dependencies"][0]["applied"],
+        true
+    );
+    let loaded = fixture.run_ms(&[
+        "--robot",
+        "load",
+        "consumer-rules",
+        "--complete",
+        "--no-track",
+    ]);
+    fixture.assert_success(
+        &loaded,
+        "load dependency after update without indexing separately",
+    );
+    assert!(
+        loaded
+            .stdout
+            .contains("durable instructions from foundation-rules")
+    );
+    Ok(())
+}
+
+#[test]
+fn dependency_updates_protect_existing_consumers_and_local_edits() -> Result<()> {
+    let mut fixture = E2EFixture::new("bundle_dependency_protection");
+    let initialized = fixture.init();
+    fixture.assert_success(&initialized, "init");
+    let directory = fixture.root.join("packages");
+    let foundation = write_dependency_bundle(
+        &directory,
+        "foundation",
+        "1.0.0",
+        "foundation-rules",
+        None,
+        vec![],
+    )?;
+    let first = write_dependency_bundle(
+        &directory,
+        "first-consumer",
+        "1.0.0",
+        "first-rules",
+        None,
+        vec![bundle_dependency(
+            "foundation",
+            "^1",
+            Some("foundation.msb"),
+            false,
+        )],
+    )?;
+    let installed = fixture.run_ms(&["--robot", "install", first.to_str().unwrap()]);
+    fixture.assert_success(&installed, "install dependency and consumer");
+
+    write_dependency_bundle(
+        &directory,
+        "foundation",
+        "2.0.0",
+        "foundation-rules",
+        None,
+        vec![],
+    )?;
+    let incompatible = fixture.run_ms(&["--robot", "bundle", "update", "foundation", "--force"]);
+    assert!(!incompatible.success);
+    assert!(
+        format!("{}{}", incompatible.stdout, incompatible.stderr)
+            .contains("first-consumer requires ^1")
+    );
+    let registry = ms::bundler::BundleRegistry::open(&fixture.ms_root.join("archive"))?;
+    assert_eq!(registry.get("foundation").unwrap().version, "1.0.0");
+
+    let removed = fixture.run_ms(&[
+        "--robot",
+        "bundle",
+        "remove",
+        "first-consumer",
+        "--remove-skills",
+        "--force",
+    ]);
+    fixture.assert_success(
+        &removed,
+        "remove consumer before incompatible dependency upgrade",
+    );
+    let source = fixture
+        .ms_root
+        .join("archive/skills/by-id/foundation-rules/SKILL.md");
+    let pristine = std::fs::read(&source)?;
+    let mut modified = pristine.clone();
+    modified.extend_from_slice(b"\nLocal prerequisite instructions must survive.\n");
+    std::fs::write(&source, &modified)?;
+    let second = write_dependency_bundle(
+        &directory,
+        "second-consumer",
+        "1.0.0",
+        "second-rules",
+        Some("foundation-rules"),
+        vec![bundle_dependency(
+            "foundation",
+            "^2",
+            Some("foundation.msb"),
+            false,
+        )],
+    )?;
+    let blocked = fixture.run_ms(&["--robot", "install", second.to_str().unwrap(), "--force"]);
+    assert!(
+        !blocked.success,
+        "root --force must not overwrite prerequisite edits"
+    );
+    assert!(format!("{}{}", blocked.stdout, blocked.stderr).contains("local modifications"));
+    assert_eq!(std::fs::read(&source)?, modified);
+    assert!(
+        !fixture
+            .ms_root
+            .join("archive/skills/by-id/second-rules")
+            .exists()
+    );
+    std::fs::write(&source, pristine)?;
+    let installed = fixture.run_ms(&["--robot", "install", second.to_str().unwrap()]);
+    fixture.assert_success(&installed, "upgrade prerequisite from its explicit source");
+    assert_eq!(installed.json()["dependencies"][0]["action"], "update");
+    assert_eq!(installed.json()["dependencies"][0]["applied"], true);
+    let registry = ms::bundler::BundleRegistry::open(&fixture.ms_root.join("archive"))?;
+    assert_eq!(registry.get("foundation").unwrap().version, "2.0.0");
+    assert_eq!(
+        registry.get("foundation").unwrap().source.to_string(),
+        format!("file:{}", foundation.display())
+    );
+    Ok(())
+}
+
+#[test]
+fn bundle_dependency_graph_rejects_unowned_skill_collisions_before_writes() -> Result<()> {
+    let mut fixture = E2EFixture::new("bundle_dependency_collision");
+    let initialized = fixture.init();
+    fixture.assert_success(&initialized, "init");
+    fixture.create_skill(
+        "existing-rules",
+        "---\nname: existing-rules\ndescription: Existing instructions\n---\n\n# Existing\n\nPreserve these instructions.\n",
+    )?;
+    let indexed = fixture.run_ms(&["--robot", "index"]);
+    fixture.assert_success(&indexed, "index existing standalone skill");
+    let canonical = fixture
+        .ms_root
+        .join("archive/skills/by-id/existing-rules/SKILL.md");
+    let original = std::fs::read(&canonical)?;
+    let directory = fixture.root.join("packages");
+    write_dependency_bundle(
+        &directory,
+        "foundation",
+        "1.0.0",
+        "existing-rules",
+        None,
+        vec![],
+    )?;
+    let root = write_dependency_bundle(
+        &directory,
+        "consumer",
+        "1.0.0",
+        "consumer-rules",
+        None,
+        vec![bundle_dependency(
+            "foundation",
+            "^1",
+            Some("foundation.msb"),
+            false,
+        )],
+    )?;
+    let blocked = fixture.run_ms(&["--robot", "install", root.to_str().unwrap(), "--force"]);
+    assert!(!blocked.success);
+    assert!(
+        format!("{}{}", blocked.stdout, blocked.stderr).contains("already exists outside bundle")
+    );
+    assert_eq!(std::fs::read(&canonical)?, original);
+    assert!(
+        !fixture
+            .ms_root
+            .join("archive/skills/by-id/consumer-rules")
+            .exists()
+    );
+    let registry = ms::bundler::BundleRegistry::open(&fixture.ms_root.join("archive"))?;
+    assert_eq!(registry.list().count(), 0);
+    Ok(())
+}
+
+#[test]
+fn bundle_dependencies_cannot_nest_inside_existing_skill_directories() -> Result<()> {
+    for (case, owner_path) in [
+        ("bundled-canonical", "skills/by-id/existing-rules"),
+        ("bundled-custom", "shared/existing-rules"),
+        ("standalone", "skills/by-id/existing-rules"),
+    ] {
+        let mut fixture = E2EFixture::new(&format!("bundle_nested_destination_{case}"));
+        let initialized = fixture.init();
+        fixture.assert_success(&initialized, "init");
+        let directory = fixture.root.join("packages");
+        if case == "standalone" {
+            fixture.create_skill(
+                "existing-rules",
+                "---\nname: existing-rules\ndescription: Existing instructions\n---\n\n# Existing\n\nPreserve these instructions.\n",
+            )?;
+            let indexed = fixture.run_ms(&["--robot", "index"]);
+            fixture.assert_success(&indexed, "index standalone owner");
+        } else {
+            let owner = write_dependency_bundle_at(
+                &directory,
+                "owner",
+                "1.0.0",
+                "existing-rules",
+                None,
+                vec![],
+                std::path::Path::new(owner_path),
+            )?;
+            let installed = fixture.run_ms(&["--robot", "install", owner.to_str().unwrap()]);
+            fixture.assert_success(&installed, "install directory owner");
+        }
+        let archive = fixture.ms_root.join("archive");
+        let existing = archive.join(owner_path).join("SKILL.md");
+        let original = std::fs::read(&existing)?;
+        let nested = std::path::Path::new(owner_path).join("assets/intruder");
+        write_dependency_bundle_at(
+            &directory,
+            "intruder",
+            "1.0.0",
+            "intruder-rules",
+            None,
+            vec![],
+            &nested,
+        )?;
+        let root = write_dependency_bundle(
+            &directory,
+            "consumer",
+            "1.0.0",
+            "consumer-rules",
+            None,
+            vec![bundle_dependency(
+                "intruder",
+                "^1",
+                Some("intruder.msb"),
+                false,
+            )],
+        )?;
+        let blocked = fixture.run_ms(&["--robot", "install", root.to_str().unwrap(), "--force"]);
+        assert!(
+            !blocked.success,
+            "{case}: an absent child is still owned by its parent skill"
+        );
+        assert!(
+            format!("{}{}", blocked.stdout, blocked.stderr).contains("bundle destinations overlap")
+        );
+        assert_eq!(std::fs::read(&existing)?, original);
+        assert!(!archive.join(&nested).exists());
+        assert!(!archive.join("skills/by-id/intruder-rules").exists());
+        assert!(!archive.join("skills/by-id/consumer-rules").exists());
+        let registry = ms::bundler::BundleRegistry::open(&archive)?;
+        assert!(registry.get("intruder").is_none());
+        assert!(registry.get("consumer").is_none());
+        assert_eq!(
+            registry.list().count(),
+            if case == "standalone" { 0 } else { 1 }
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn bundle_preflight_rejects_reserved_archive_destinations_before_writes() -> Result<()> {
+    let mut fixture = E2EFixture::new("bundle_reserved_archive_destinations");
+    let initialized = fixture.init();
+    fixture.assert_success(&initialized, "init");
+    let directory = fixture.root.join("packages");
+    let archive = fixture.ms_root.join("archive");
+    let original_head = std::fs::read(archive.join(".git/HEAD"))?;
+    for destination in [
+        ".git/refs/heads/new-dir",
+        "./.git/refs/heads/new-dir",
+        ".GIT/refs/heads/new-dir",
+        "bundles/backups/new-dir",
+        "./BUNDLES/backups/new-dir",
+        "builds/new-dir",
+        "tombstones/new-dir",
+        "skills/by-source/new-dir",
+    ] {
+        let reserved = write_dependency_bundle_at(
+            &directory,
+            "reserved",
+            "1.0.0",
+            "reserved-rules",
+            None,
+            vec![],
+            std::path::Path::new(destination),
+        )?;
+        let root = write_dependency_bundle(
+            &directory,
+            "consumer",
+            "1.0.0",
+            "consumer-rules",
+            None,
+            vec![bundle_dependency(
+                "reserved",
+                "^1",
+                Some("reserved.msb"),
+                false,
+            )],
+        )?;
+        for source in [&reserved, &root] {
+            let blocked =
+                fixture.run_ms(&["--robot", "install", source.to_str().unwrap(), "--force"]);
+            assert!(
+                !blocked.success,
+                "reserved destination must fail: {destination}"
+            );
+            assert!(
+                format!("{}{}", blocked.stdout, blocked.stderr)
+                    .contains("reserved archive directory")
+            );
+            assert!(!archive.join(destination).exists());
+            assert!(!archive.join("skills/by-id/reserved-rules").exists());
+            assert!(!archive.join("skills/by-id/consumer-rules").exists());
+            assert_eq!(std::fs::read(archive.join(".git/HEAD"))?, original_head);
+            let registry = ms::bundler::BundleRegistry::open(&archive)?;
+            assert_eq!(registry.list().count(), 0);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn bundle_update_rejects_relocation_inside_its_own_skill_directory() -> Result<()> {
+    let mut fixture = E2EFixture::new("bundle_nested_self_relocation");
+    let initialized = fixture.init();
+    fixture.assert_success(&initialized, "init");
+    let directory = fixture.root.join("packages");
+    let source = write_dependency_bundle(
+        &directory,
+        "relocating",
+        "1.0.0",
+        "existing-rules",
+        None,
+        vec![],
+    )?;
+    let installed = fixture.run_ms(&["--robot", "install", source.to_str().unwrap()]);
+    fixture.assert_success(&installed, "install original skill");
+    let archive = fixture.ms_root.join("archive");
+    let existing = archive.join("skills/by-id/existing-rules/SKILL.md");
+    let original = std::fs::read(&existing)?;
+    let nested = std::path::Path::new("skills/by-id/existing-rules/assets/moved");
+    write_dependency_bundle_at(
+        &directory,
+        "relocating",
+        "1.1.0",
+        "existing-rules",
+        None,
+        vec![],
+        nested,
+    )?;
+    let blocked = fixture.run_ms(&["--robot", "bundle", "update", "relocating", "--force"]);
+    assert!(
+        !blocked.success,
+        "ownership must not permit overlapping relocation"
+    );
+    assert!(
+        format!("{}{}", blocked.stdout, blocked.stderr).contains("bundle destinations overlap")
+    );
+    assert_eq!(std::fs::read(&existing)?, original);
+    assert!(!archive.join(nested).exists());
+    let registry = ms::bundler::BundleRegistry::open(&archive)?;
+    assert_eq!(registry.get("relocating").unwrap().version, "1.0.0");
+    Ok(())
+}
+
+#[test]
+fn bundle_dependencies_recheck_legacy_graphs_without_overwriting_local_edits() -> Result<()> {
+    let mut fixture = E2EFixture::new("bundle_legacy_dependency_graph");
+    let initialized = fixture.init();
+    fixture.assert_success(&initialized, "init");
+    let directory = fixture.root.join("packages");
+    write_dependency_bundle(
+        &directory,
+        "foundation",
+        "1.0.0",
+        "foundation-rules",
+        None,
+        vec![],
+    )?;
+    let middle = write_dependency_bundle(
+        &directory,
+        "middle",
+        "1.0.0",
+        "middle-rules",
+        Some("foundation-rules"),
+        vec![bundle_dependency(
+            "foundation",
+            "^1",
+            Some("foundation.msb"),
+            false,
+        )],
+    )?;
+    let installed = fixture.run_ms(&["--robot", "install", middle.to_str().unwrap()]);
+    fixture.assert_success(&installed, "install middle bundle");
+
+    // Recreate an old registration that retained the skill but had neither
+    // dependency metadata nor its required prerequisite installed.
+    let archive = fixture.ms_root.join("archive");
+    let registry_path = archive.join("bundles/installed_bundles.json");
+    let mut legacy: serde_json::Value = serde_json::from_slice(&std::fs::read(&registry_path)?)?;
+    let entry = legacy["middle"].as_object_mut().unwrap();
+    let _ = entry.remove("dependencies");
+    let _ = entry.remove("dependency_base");
+    std::fs::write(&registry_path, serde_json::to_vec_pretty(&legacy)?)?;
+    let removed = fixture.run_ms(&[
+        "--robot",
+        "bundle",
+        "remove",
+        "foundation",
+        "--remove-skills",
+        "--force",
+    ]);
+    fixture.assert_success(&removed, "recreate missing legacy prerequisite");
+    assert!(!archive.join("skills/by-id/foundation-rules").exists());
+
+    let root = write_dependency_bundle(
+        &directory,
+        "consumer",
+        "1.0.0",
+        "consumer-rules",
+        Some("middle-rules"),
+        vec![bundle_dependency("middle", "^1", None, false)],
+    )?;
+    let offline = middle.with_extension("offline");
+    std::fs::rename(&middle, &offline)?;
+    let blocked = fixture.run_ms(&["--robot", "install", root.to_str().unwrap()]);
+    assert!(
+        !blocked.success,
+        "legacy graph must be fetched from its stored source"
+    );
+    assert!(!archive.join("skills/by-id/consumer-rules").exists());
+    assert!(!archive.join("skills/by-id/foundation-rules").exists());
+    std::fs::rename(&offline, &middle)?;
+
+    let middle_skill = archive.join("skills/by-id/middle-rules/SKILL.md");
+    let pristine = std::fs::read(&middle_skill)?;
+    let mut modified = pristine.clone();
+    modified.extend_from_slice(b"\nLocal legacy instructions must survive.\n");
+    std::fs::write(&middle_skill, &modified)?;
+    let blocked = fixture.run_ms(&["--robot", "install", root.to_str().unwrap(), "--force"]);
+    assert!(
+        !blocked.success,
+        "root force must not overwrite legacy dependency edits"
+    );
+    assert!(format!("{}{}", blocked.stdout, blocked.stderr).contains("local modifications"));
+    assert_eq!(std::fs::read(&middle_skill)?, modified);
+    assert!(!archive.join("skills/by-id/consumer-rules").exists());
+    assert!(!archive.join("skills/by-id/foundation-rules").exists());
+    std::fs::write(&middle_skill, &pristine)?;
+
+    let installed = fixture.run_ms(&["--robot", "install", root.to_str().unwrap()]);
+    fixture.assert_success(&installed, "recover the verified legacy dependency graph");
+    let report = installed.json();
+    let dependencies = report["dependencies"].as_array().unwrap();
+    assert!(dependencies.iter().any(|dependency| {
+        dependency["bundle_id"] == "foundation" && dependency["action"] == "install"
+    }));
+    assert!(dependencies.iter().any(|dependency| {
+        dependency["bundle_id"] == "middle" && dependency["action"] == "update"
+    }));
+    assert!(
+        dependencies
+            .iter()
+            .all(|dependency| dependency["applied"] == true)
+    );
+    let registry = ms::bundler::BundleRegistry::open(&archive)?;
+    let restored = registry.get("middle").unwrap();
+    assert!(restored.dependency_base.is_some());
+    assert_eq!(restored.dependencies[0].id, "foundation");
+    let loaded = fixture.run_ms(&[
+        "--robot",
+        "load",
+        "consumer-rules",
+        "--complete",
+        "--no-track",
+    ]);
+    fixture.assert_success(&loaded, "load the restored transitive dependency");
+    assert!(
+        loaded.json()["data"]["content"]
+            .as_str()
+            .unwrap()
+            .contains("durable instructions from foundation-rules")
+    );
+    Ok(())
+}
+
+#[test]
+fn bundle_dependencies_enforce_trust_and_integrity_before_root_installation() -> Result<()> {
+    let mut fixture = E2EFixture::new("bundle_dependency_trust");
+    let initialized = fixture.init();
+    fixture.assert_success(&initialized, "init");
+    let directory = fixture.root.join("packages");
+    let foundation = write_dependency_bundle(
+        &directory,
+        "foundation",
+        "1.0.0",
+        "foundation-rules",
+        None,
+        vec![],
+    )?;
+    let mut package = ms::bundler::BundlePackage::from_bytes(&std::fs::read(&foundation)?)?;
+    let signer = ms::bundler::Ed25519Signer::from_seed(&[81u8; 32])?;
+    let signature = signer.sign(
+        package.manifest.checksum.as_deref().unwrap().as_bytes(),
+        "untrusted-prerequisite",
+    );
+    package.manifest.signatures.push(signature);
+    let signed = package.to_bytes()?;
+    std::fs::write(&foundation, &signed)?;
+    let root = write_dependency_bundle(
+        &directory,
+        "consumer",
+        "1.0.0",
+        "consumer-rules",
+        None,
+        vec![bundle_dependency(
+            "foundation",
+            "^1",
+            Some("foundation.msb"),
+            false,
+        )],
+    )?;
+    let untrusted = fixture.run_ms(&["--robot", "install", root.to_str().unwrap()]);
+    assert!(!untrusted.success);
+    assert!(
+        !fixture
+            .ms_root
+            .join("archive/skills/by-id/consumer-rules")
+            .exists()
+    );
+    assert!(
+        !fixture
+            .ms_root
+            .join("archive/skills/by-id/foundation-rules")
+            .exists()
+    );
+    let registry = ms::bundler::BundleRegistry::open(&fixture.ms_root.join("archive"))?;
+    assert_eq!(registry.list().count(), 0);
+
+    package.manifest.bundle.description = Some("tampered after signing".into());
+    std::fs::write(&foundation, package.to_bytes()?)?;
+    let corrupt = fixture.run_ms(&["--robot", "install", root.to_str().unwrap(), "--no-verify"]);
+    assert!(
+        !corrupt.success,
+        "--no-verify must not disable checksum validation"
+    );
+    assert!(format!("{}{}", corrupt.stdout, corrupt.stderr).contains("checksum"));
+    assert!(
+        !fixture
+            .ms_root
+            .join("archive/skills/by-id/consumer-rules")
+            .exists()
+    );
+    std::fs::write(&foundation, signed)?;
+    let installed = fixture.run_ms(&["--robot", "install", root.to_str().unwrap(), "--no-verify"]);
+    fixture.assert_success(
+        &installed,
+        "honor explicit signature verification override for dependencies",
+    );
+    Ok(())
+}
+
+#[test]
+fn removing_directory_bundles_unpublishes_skills_and_preserves_local_package_files() -> Result<()> {
+    for legacy in [false, true] {
+        let mut fixture = E2EFixture::new(&format!("remove_directory_bundle_{legacy}"));
+        let initialized = fixture.init();
+        fixture.assert_success(&initialized, "init");
+        let id = "team-rules";
+        let relative = if legacy { id } else { "team/shared/rules" };
+        let source = write_dependency_bundle_at(
+            &fixture.root.join("packages"),
+            "team",
+            "1.0.0",
+            id,
+            None,
+            vec![],
+            std::path::Path::new(relative),
+        )?;
+        let install = ["--robot", "install", source.to_str().unwrap()];
+        let installed = fixture.run_ms(&install);
+        fixture.assert_success(&installed, "install directory bundle");
+
+        let archive = fixture.ms_root.join("archive");
+        let package_dir = archive.join(relative);
+        let canonical = archive.join("skills/by-id").join(id);
+        let registry_path = archive.join("bundles/installed_bundles.json");
+        if legacy {
+            let mut registry: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&registry_path)?)?;
+            let _ = registry["team"]
+                .as_object_mut()
+                .unwrap()
+                .remove("skill_paths");
+            std::fs::write(&registry_path, serde_json::to_vec_pretty(&registry)?)?;
+        }
+        std::fs::write(package_dir.join("SKILL.md"), "local edits")?;
+        std::fs::write(package_dir.join("notes.txt"), "local notes")?;
+
+        let removed = fixture.run_ms(&[
+            "--robot",
+            "bundle",
+            "remove",
+            "team",
+            "--remove-skills",
+            "--force",
+        ]);
+        fixture.assert_success(&removed, "uninstall directory bundle");
+        let report = removed.json();
+        assert_eq!(report["skills_removed"], serde_json::json!([id]));
+        assert!(!canonical.exists());
+        assert!(!package_dir.exists());
+        assert!(
+            ms::bundler::BundleRegistry::open(&archive)?
+                .get("team")
+                .is_none()
+        );
+        let saved = std::path::Path::new(report["package_backup"].as_str().unwrap()).join(id);
+        assert_eq!(
+            std::fs::read_to_string(saved.join("SKILL.md"))?,
+            "local edits"
+        );
+        assert_eq!(
+            std::fs::read_to_string(saved.join("notes.txt"))?,
+            "local notes"
+        );
+        let loaded = fixture.run_ms(&["--robot", "load", id]);
+        assert!(!loaded.success, "removed skill remains loadable");
+
+        let reinstalled = fixture.run_ms(&install);
+        fixture.assert_success(&reinstalled, "reinstall into the vacated path");
+        let kept = fixture.run_ms(&["--robot", "bundle", "remove", "team", "--force"]);
+        fixture.assert_success(&kept, "unregister without removing skills");
+        assert!(package_dir.join("SKILL.md").is_file());
+        assert!(canonical.join("skill.spec.json").is_file());
+        let retained = fixture.run_ms(&["--robot", "load", id]);
+        fixture.assert_success(&retained, "registry-only removal retains usable skills");
+    }
+    Ok(())
+}
+
+#[test]
+fn bundle_removal_preserves_the_installation_when_a_tombstone_cannot_be_written() -> Result<()> {
+    let mut fixture = E2EFixture::new("bundle_remove_backup_failure");
+    let initialized = fixture.init();
+    fixture.assert_success(&initialized, "init");
+    let source = write_dependency_bundle(
+        &fixture.root.join("packages"),
+        "team",
+        "1.0.0",
+        "team-rules",
+        None,
+        vec![],
+    )?;
+    let installed = fixture.run_ms(&["--robot", "install", source.to_str().unwrap()]);
+    fixture.assert_success(&installed, "install bundle");
+    let archive = fixture.ms_root.join("archive");
+    let skill = archive.join("skills/by-id/team-rules/SKILL.md");
+    let before = std::fs::read(&skill)?;
+    let tombstones = fixture.ms_root.join("tombstones");
+    let prior = fixture.root.join("saved-tombstones");
+    if tombstones.exists() {
+        std::fs::rename(&tombstones, &prior)?;
+    }
+    std::fs::write(&tombstones, "block tombstone creation")?;
+
+    let remove = [
+        "--robot",
+        "bundle",
+        "remove",
+        "team",
+        "--remove-skills",
+        "--force",
+    ];
+    let blocked = fixture.run_ms(&remove);
+    assert!(!blocked.success, "removal bypassed a failed tombstone");
+    assert_eq!(std::fs::read(&skill)?, before);
+    assert!(
+        ms::bundler::BundleRegistry::open(&archive)?
+            .get("team")
+            .is_some()
+    );
+
+    std::fs::rename(&tombstones, fixture.root.join("obstruction"))?;
+    if prior.exists() {
+        std::fs::rename(prior, tombstones)?;
+    }
+    let retried = fixture.run_ms(&remove);
+    fixture.assert_success(&retried, "retry removal after restoring tombstone storage");
+    assert!(!skill.exists());
+    assert!(
+        ms::bundler::BundleRegistry::open(&archive)?
+            .get("team")
+            .is_none()
+    );
+    Ok(())
+}
+
+#[test]
+fn bundle_updates_keep_ownership_and_local_edits_when_upstream_drops_or_relocates_skills()
+-> Result<()> {
+    for selective in [false, true] {
+        let mut fixture = E2EFixture::new(&format!("bundle_keep_deployments_{selective}"));
+        let initialized = fixture.init();
+        fixture.assert_success(&initialized, "init");
+        let packages = fixture.root.join("packages");
+        let old_id = "team-rules";
+        let old_path = std::path::Path::new("deployed/team");
+        let new_path = std::path::Path::new("layout-v3/team");
+        let source =
+            write_dependency_bundle_at(&packages, "team", "1.0.0", old_id, None, vec![], old_path)?;
+        let mut install = vec!["--robot", "install", source.to_str().unwrap()];
+        if selective {
+            install.extend(["--skills", old_id]);
+        }
+        let result = fixture.run_ms(&install);
+        fixture.assert_success(&result, "install release one");
+        let archive = fixture.ms_root.join("archive");
+        let local = archive.join(old_path).join("SKILL.md");
+        std::fs::write(&local, "preserve this customization")?;
+
+        write_dependency_bundle(&packages, "team", "2.0.0", "next-rules", None, vec![])?;
+        let preview = fixture.run_ms(&["--robot", "bundle", "update", "team", "--dry-run"]);
+        fixture.assert_success(&preview, "preview removal from upstream");
+        assert_eq!(
+            preview.json()["updates"][0]["retained_skills"],
+            serde_json::json!([old_id])
+        );
+        let applied = fixture.run_ms(&["--robot", "bundle", "update", "team"]);
+        fixture.assert_success(&applied, "retain prior release's skill");
+        assert_eq!(applied.json()["updates"][0]["applied"], true);
+        assert_eq!(
+            std::fs::read_to_string(&local)?,
+            "preserve this customization"
+        );
+        assert_eq!(archive.join("skills/by-id/next-rules").exists(), !selective);
+        let list = fixture.run_ms(&["--robot", "bundle", "list"]);
+        fixture.assert_success(&list, "list retained ownership");
+        assert_eq!(
+            list.json()["bundles"][0]["retained_skills"],
+            serde_json::json!([old_id])
+        );
+        let loaded = fixture.run_ms(&["--robot", "load", old_id, "--no-track"]);
+        fixture.assert_success(&loaded, "load retained published skill");
+        let competing =
+            write_dependency_bundle(&packages, "competitor", "1.0.0", old_id, None, vec![])?;
+        let collision =
+            fixture.run_ms(&["--robot", "install", competing.to_str().unwrap(), "--force"]);
+        assert!(
+            !collision.success,
+            "another bundle claimed a retained skill"
+        );
+
+        write_dependency_bundle_at(&packages, "team", "3.0.0", old_id, None, vec![], new_path)?;
+        let held = fixture.run_ms(&["--robot", "bundle", "update", "team"]);
+        fixture.assert_success(&held, "check local edits at the original location");
+        assert_eq!(
+            held.json()["updates"][0]["skipped_reason"],
+            "conflicts_detected"
+        );
+        assert_eq!(
+            held.json()["updates"][0]["conflicts"][0]["skill_id"],
+            old_id
+        );
+        assert_eq!(
+            std::fs::read_to_string(&local)?,
+            "preserve this customization"
+        );
+        assert!(!archive.join(new_path).exists());
+
+        let replaced = fixture.run_ms(&["--robot", "bundle", "update", "team", "--force"]);
+        fixture.assert_success(
+            &replaced,
+            "apply reintroduced skill at the installed location",
+        );
+        assert_eq!(replaced.json()["updates"][0]["applied"], true);
+        assert!(!archive.join(new_path).exists());
+        let spec: serde_json::Value = serde_json::from_slice(&std::fs::read(
+            archive.join(old_path).join("skill.spec.json"),
+        )?)?;
+        assert_eq!(spec["metadata"]["version"], "3.0.0");
+        let registry = ms::bundler::BundleRegistry::open(&archive)?;
+        let updated = registry.get("team").unwrap();
+        assert!(!updated.retained_skills.contains(&old_id.to_string()));
+        assert_eq!(updated.skill_paths[old_id], old_path);
+        let removed = fixture.run_ms(&[
+            "--robot",
+            "bundle",
+            "remove",
+            "team",
+            "--remove-skills",
+            "--force",
+        ]);
+        fixture.assert_success(&removed, "uninstall all current and retained skills");
+        assert!(!archive.join(old_path).exists());
+        assert!(!archive.join("skills/by-id/next-rules").exists());
+        assert!(!archive.join("skills/by-id/team-rules").exists());
+    }
     Ok(())
 }

@@ -276,16 +276,29 @@ pub struct JfpError {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct JfpCloudState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote: Option<JfpRemoteIdentity>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_cursor: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_server_time: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_etag: Option<String>,
+    /// Selection associated with the incremental pull cursor. Changing filters
+    /// must replay remote history so newly included skills can be discovered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection_fingerprint: Option<String>,
     #[serde(default)]
     pub skill_revisions: HashMap<String, i64>,
     #[serde(default)]
     pub pending_queue: Vec<JfpPendingChange>,
+}
+
+/// Revision IDs and pending edits belong to one configured cloud destination.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct JfpRemoteIdentity {
+    pub name: String,
+    pub url: String,
 }
 
 /// Pending change for offline queue.
@@ -575,13 +588,14 @@ pub fn skill_spec_to_payload(spec: &SkillSpec, device_id: &str) -> Result<JfpSki
     let spec_json = serde_json::to_value(spec)
         .map_err(|e| MsError::Config(format!("Failed to serialize spec: {e}")))?;
     let content_hash = hash_spec_json(&spec_json)?;
+    let skill_md = crate::core::spec_lens::compile_markdown(spec);
 
     Ok(JfpSkillPayload {
         ms_skill_id: spec.metadata.id.clone(),
         format_version: spec.format_version.clone(),
         content_hash,
         spec: spec_json,
-        skill_md: String::new(), // Would need to be read from SKILL.md file
+        skill_md,
         version: Some(spec.metadata.version.clone()),
         updated_at: Some(chrono::Utc::now().to_rfc3339()),
         source_device_id: Some(device_id.to_string()),
@@ -590,8 +604,41 @@ pub fn skill_spec_to_payload(spec: &SkillSpec, device_id: &str) -> Result<JfpSki
 
 /// Convert JfpSkillPayload to SkillSpec.
 pub fn payload_to_skill_spec(payload: &JfpSkillPayload) -> Result<SkillSpec> {
+    if !payload.spec.is_null() {
+        match serde_json::from_value::<SkillSpec>(payload.spec.clone()) {
+            Ok(mut spec) => {
+                validate_payload_identity(&mut spec, &payload.ms_skill_id)?;
+                return Ok(spec);
+            }
+            Err(err) => {
+                tracing::warn!(
+                    skill_id = %payload.ms_skill_id,
+                    error = %err,
+                    "JFP skill spec failed to parse; falling back to skill_md"
+                );
+            }
+        }
+    }
+    if !payload.skill_md.trim().is_empty() {
+        let mut spec = crate::core::spec_lens::parse_markdown(&payload.skill_md)?;
+        validate_payload_identity(&mut spec, &payload.ms_skill_id)?;
+        return Ok(spec);
+    }
     serde_json::from_value(payload.spec.clone())
         .map_err(|e| MsError::Config(format!("Failed to deserialize spec: {e}")))
+}
+
+fn validate_payload_identity(spec: &mut SkillSpec, expected_id: &str) -> Result<()> {
+    if spec.metadata.id.is_empty() {
+        spec.metadata.id = expected_id.to_string();
+    }
+    if spec.metadata.id != expected_id {
+        return Err(MsError::ValidationFailed(format!(
+            "JFP payload ID {expected_id} does not match spec ID {}",
+            spec.metadata.id
+        )));
+    }
+    Ok(())
 }
 
 /// Hash spec JSON for content comparison.
@@ -600,7 +647,7 @@ pub fn hash_spec_json(spec: &serde_json::Value) -> Result<String> {
         .map_err(|e| MsError::Config(format!("Failed to serialize spec: {e}")))?;
     let mut hasher = Sha256::new();
     hasher.update(&json);
-    Ok(format!("{:x}", hasher.finalize()))
+    Ok(hex::encode(hasher.finalize()))
 }
 
 /// Create a push item from a SkillSpec.
@@ -609,16 +656,18 @@ pub fn create_push_item(
     base_revision_id: Option<i64>,
     deleted: bool,
 ) -> Result<JfpPushItem> {
-    let spec_json = serde_json::to_value(spec)
-        .map_err(|e| MsError::Config(format!("Failed to serialize spec: {e}")))?;
-    let content_hash = hash_spec_json(&spec_json)?;
+    let payload = skill_spec_to_payload(spec, "local")?;
 
     Ok(JfpPushItem {
-        ms_skill_id: spec.metadata.id.clone(),
-        content_hash,
+        ms_skill_id: payload.ms_skill_id,
+        content_hash: payload.content_hash,
         base_revision_id,
-        spec: if deleted { None } else { Some(spec_json) },
-        skill_md: None, // Would need to be read from SKILL.md file
+        spec: if deleted { None } else { Some(payload.spec) },
+        skill_md: if deleted {
+            None
+        } else {
+            Some(payload.skill_md)
+        },
         deleted: if deleted { Some(true) } else { None },
     })
 }
@@ -626,6 +675,37 @@ pub fn create_push_item(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_payload_rejects_mismatched_spec_and_markdown_ids() {
+        let spec = crate::core::spec_lens::parse_markdown(
+            "---\nid: original\nname: Original\ndescription: Original instructions\n---\n\n## Rules\n\n- Keep the original skill identity.\n",
+        ).unwrap();
+        let mut payload = skill_spec_to_payload(&spec, "identity-test").unwrap();
+        assert_eq!(
+            payload_to_skill_spec(&payload).unwrap().metadata.id,
+            "original"
+        );
+        payload.ms_skill_id = "unrelated".into();
+        assert!(
+            payload_to_skill_spec(&payload)
+                .unwrap_err()
+                .to_string()
+                .contains("does not match")
+        );
+        payload.spec = serde_json::Value::Null;
+        assert!(
+            payload_to_skill_spec(&payload)
+                .unwrap_err()
+                .to_string()
+                .contains("does not match")
+        );
+        payload.ms_skill_id = "original".into();
+        assert_eq!(
+            payload_to_skill_spec(&payload).unwrap().metadata.id,
+            "original"
+        );
+    }
 
     #[test]
     fn test_protocol_version() {

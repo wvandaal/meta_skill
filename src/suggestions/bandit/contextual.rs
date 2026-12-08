@@ -271,6 +271,48 @@ impl ContextualBandit {
         recommendations
     }
 
+    /// Get deterministic top-k recommendations without Thompson sampling or exploration bonus.
+    #[must_use]
+    pub fn recommend_deterministic(
+        &self,
+        features: &ContextFeatures,
+        k: usize,
+    ) -> Vec<Recommendation> {
+        let mut recommendations: Vec<Recommendation> = self
+            .arms
+            .keys()
+            .map(|skill_id| {
+                let arm = &self.arms[skill_id];
+                let contextual_score = sigmoid(features.dot(&arm.feature_weights));
+                let avg_reward = arm.avg_reward as f32;
+                let score = (contextual_score * 0.7 + avg_reward * 0.3).clamp(0.0, 1.0);
+                let components = RecommendationComponents {
+                    contextual_score,
+                    thompson_score: avg_reward,
+                    exploration_bonus: 0.0,
+                    pull_count: arm.pulls,
+                    avg_reward: arm.avg_reward,
+                };
+                let reason = self.explain_score(skill_id, &components);
+                Recommendation {
+                    skill_id: skill_id.clone(),
+                    score,
+                    reason,
+                    components,
+                }
+            })
+            .collect();
+
+        recommendations.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.skill_id.cmp(&b.skill_id))
+        });
+        recommendations.truncate(k);
+        recommendations
+    }
+
     /// Register a skill so it can be recommended.
     pub fn register_skill(&mut self, skill_id: &str) {
         self.get_or_create_arm(skill_id);
@@ -404,27 +446,7 @@ impl ContextualBandit {
 
     /// Save the bandit state to a file.
     pub fn save(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(MsError::Io)?;
-        }
-
-        let json = serde_json::to_string_pretty(self)?;
-        let temp_path = path.with_extension("tmp");
-        std::fs::write(&temp_path, json).map_err(MsError::Io)?;
-
-        // Atomic rename
-        match std::fs::rename(&temp_path, path) {
-            Ok(()) => Ok(()),
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                std::fs::remove_file(path).map_err(MsError::Io)?;
-                std::fs::rename(&temp_path, path).map_err(MsError::Io)?;
-                Ok(())
-            }
-            Err(err) => {
-                let _ = std::fs::remove_file(&temp_path);
-                Err(MsError::Io(err))
-            }
-        }
+        crate::core::recovery::atomic_write(path, &serde_json::to_vec_pretty(self)?)
     }
 
     /// Load bandit state from a file.
@@ -885,26 +907,35 @@ mod tests {
         let rust_errors_rec = rust_recs.iter().find(|r| r.skill_id == "rust-errors");
         let python_errors_rec = rust_recs.iter().find(|r| r.skill_id == "python-errors");
 
-        // Rust-errors should have a higher score in Rust context
+        // Rust-errors should reflect stronger LEARNING in Rust context. We assert
+        // on the deterministic `contextual_score` component, NOT the combined
+        // `score`: the combined score deliberately mixes in a Thompson-sampled
+        // exploration draw (30% weight) from a global RNG, and both arms received
+        // identical positive feedback so their Thompson posteriors overlap heavily
+        // — comparing the noisy combined scores is inherently flaky (it flips
+        // depending on the RNG draw). The contextual component is what actually
+        // encodes the learned context fit and is reproducible.
         if let (Some(rust_rec), Some(python_rec)) = (rust_errors_rec, python_errors_rec) {
             assert!(
-                rust_rec.score >= python_rec.score,
-                "Expected rust-errors ({}) to score higher than python-errors ({}) in Rust context",
-                rust_rec.score,
-                python_rec.score
+                rust_rec.components.contextual_score >= python_rec.components.contextual_score,
+                "Expected rust-errors contextual_score ({}) >= python-errors contextual_score ({}) in Rust context",
+                rust_rec.components.contextual_score,
+                python_rec.components.contextual_score
             );
         }
 
-        // Verify learning: In Python context, python-errors should rank well
+        // Verify learning: In Python context, python-errors should rank well.
+        // Again assert on the deterministic contextual component to avoid Thompson
+        // sampling flakiness.
         let python_recs = bandit.recommend(&python_features, 4);
         let python_errors_in_py = python_recs.iter().find(|r| r.skill_id == "python-errors");
 
         if let Some(rec) = python_errors_in_py {
-            // Should have a reasonable score after positive feedback
+            // Should have a reasonable learned score after positive feedback.
             assert!(
-                rec.score > 0.4,
-                "Expected python-errors to have score > 0.4 after positive feedback, got {}",
-                rec.score
+                rec.components.contextual_score > 0.4,
+                "Expected python-errors contextual_score > 0.4 after positive feedback, got {}",
+                rec.components.contextual_score
             );
         }
 

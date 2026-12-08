@@ -4,14 +4,17 @@
 //! similarity via RRF fusion.
 
 use clap::Args;
-use console::style;
+use tracing::debug;
+
+use crate::storage::sqlite::SkillRecord;
 
 use crate::app::AppContext;
 use crate::cli::formatters::SearchResults;
 use crate::cli::output::{Formattable, OutputFormat};
 use crate::error::{MsError, Result};
 use crate::search::{
-    RrfConfig, SearchFilters, SearchLayer, VectorIndex, build_embedder, fuse_simple,
+    FilterResult, HybridResult, RrfConfig, SearchContext, SearchFilters, SearchLayer, VectorIndex,
+    admit_semantic_candidates, build_embedder, fuse_results, matches_skill_record,
 };
 
 #[derive(Args, Debug)]
@@ -46,197 +49,396 @@ pub struct SearchArgs {
     /// Show snippets of matching content
     #[arg(long)]
     pub snippets: bool,
+
+    /// Show detailed ranking explanation (BM25 rank/score, semantic rank/score, RRF contribution)
+    #[arg(long)]
+    pub explain: bool,
+}
+
+struct RankedSearch {
+    results: Vec<(SkillRecord, f32)>,
+    explanations: Vec<HybridResult>,
+    config: RrfConfig,
+    filter_audit: FilterResult,
+    search_ctx: SearchContext,
+    search_type: &'static str,
+}
+
+impl SearchArgs {
+    pub(super) fn filters(&self) -> std::result::Result<SearchFilters, String> {
+        let mut filters = SearchFilters::new().include_deprecated(self.include_deprecated);
+        if let Some(tags) = &self.tags {
+            filters = filters.tags(SearchFilters::parse_tags(tags));
+        }
+        if let Some(value) = &self.layer {
+            let layer = SearchLayer::from_str(value).ok_or_else(|| {
+                format!("Invalid layer '{value}'. Valid: base, org, project, user")
+            })?;
+            filters = filters.layer(layer);
+        }
+        if let Some(min_quality) = self.min_quality {
+            filters = filters.min_quality(min_quality);
+        }
+        Ok(filters)
+    }
 }
 
 pub fn run(ctx: &AppContext, args: &SearchArgs) -> Result<()> {
-    // Build search filters
-    let mut filters = SearchFilters::new();
-
-    if let Some(ref tags_str) = args.tags {
-        filters = filters.tags(SearchFilters::parse_tags(tags_str));
-    }
-
-    if let Some(ref layer_str) = args.layer {
-        if let Some(layer) = SearchLayer::from_str(layer_str) {
-            filters = filters.layer(layer);
-        } else {
-            let error_msg = format!(
-                "Invalid layer '{}'. Valid: base, org, project, user",
-                layer_str
-            );
-            match ctx.output_format {
-                OutputFormat::Json | OutputFormat::Jsonl => {
-                    println!(
-                        "{}",
-                        serde_json::json!({
-                            "status": "error",
-                            "message": error_msg
-                        })
-                    );
-                }
-                _ => {
-                    println!("{} {}", style("!").yellow(), error_msg);
-                }
+    let filters = match args.filters() {
+        Ok(filters) => filters,
+        Err(message) => {
+            if matches!(ctx.output_format, OutputFormat::Json | OutputFormat::Jsonl) {
+                println!(
+                    "{}",
+                    serde_json::json!({"status": "error", "message": message})
+                );
+            } else {
+                println!("! {message}");
             }
             return Ok(());
         }
-    }
-
-    if let Some(min_q) = args.min_quality {
-        filters = filters.min_quality(min_q);
-    }
-
-    filters = filters.include_deprecated(args.include_deprecated);
-
-    // Execute search
-    match args.search_type.as_str() {
-        "bm25" => search_bm25(ctx, args, &filters),
-        "semantic" => {
-            if !ctx.config.search.use_embeddings {
-                return Err(MsError::Config(
-                    "semantic search disabled (search.use_embeddings=false)".to_string(),
-                ));
-            }
-            search_semantic(ctx, args, &filters)
+    };
+    let ranked = execute_search(ctx, args, &filters, None)?;
+    if args.explain {
+        if ctx.output_format != OutputFormat::Human {
+            return crate::cli::output::emit_json(&explained_payload(ctx, args, &ranked));
         }
-        "hybrid" | _ => {
-            if !ctx.config.search.use_embeddings {
-                return search_bm25(ctx, args, &filters);
-            }
-            search_hybrid(ctx, args, &filters)
-        }
+        display_explained_results(ctx, args, &ranked);
+        return Ok(());
+    }
+    println!("{}", format_results(args, &ranked, ctx.output_format));
+    Ok(())
+}
+
+/// Return the CLI's machine-readable search response without writing to MCP stdout.
+pub(super) fn search_json(
+    ctx: &AppContext,
+    args: &SearchArgs,
+    filters: &SearchFilters,
+    cwd: Option<&std::path::Path>,
+) -> Result<String> {
+    let ranked = execute_search(ctx, args, filters, cwd)?;
+    if args.explain {
+        Ok(serde_json::to_string_pretty(&explained_payload(
+            ctx, args, &ranked,
+        ))?)
+    } else {
+        Ok(format_results(args, &ranked, OutputFormat::Json))
     }
 }
 
-fn search_hybrid(ctx: &AppContext, args: &SearchArgs, filters: &SearchFilters) -> Result<()> {
-    // Fetch enough results from both systems for fusion
-    // Increase limit to allow for filtering
-    let fetch_limit = args.limit * 50;
-
-    // BM25 search using SQLite FTS
-    let bm25_candidates = ctx.db.search_fts(&args.query, fetch_limit)?;
-
-    // Build semantic search using embeddings
-    let embedder = build_embedder(&ctx.config.search)?;
-    let query_embedding = embedder.embed(&args.query);
-
-    // Load embeddings from database
-    let mut vector_index = VectorIndex::new(embedder.dims());
-    let all_embeddings = ctx.db.get_all_embeddings()?;
-
-    for (id, embedding) in all_embeddings {
-        let _ = vector_index.insert(id, embedding);
+fn execute_search(
+    ctx: &AppContext,
+    args: &SearchArgs,
+    filters: &SearchFilters,
+    cwd: Option<&std::path::Path>,
+) -> Result<RankedSearch> {
+    if args.search_type == "semantic" && !ctx.config.search.use_embeddings {
+        return Err(MsError::Config(
+            "semantic search disabled (search.use_embeddings=false)".to_string(),
+        ));
     }
 
-    // Semantic search
-    let semantic_results = vector_index.search(&query_embedding, fetch_limit);
+    // Aliases are registry references. Resolve them before textual retrieval so an
+    // alias can be added or removed without rewriting the search index.
+    if let Some(skill) = exact_alias(ctx, &args.query)? {
+        let mut audit = FilterResult::new(1, filters);
+        let mut results = Vec::new();
+        let mut explanations = Vec::new();
+        if audit.evaluate_candidate(
+            &parse_tags_from_metadata(&skill.metadata_json),
+            &skill.source_layer,
+            skill.quality_score as f32,
+            skill.is_deprecated,
+        ) && args.limit > 0
+        {
+            explanations.push(HybridResult {
+                skill_id: skill.id.clone(),
+                score: 1.0,
+                bm25_rank: None,
+                semantic_rank: None,
+                bm25_score: None,
+                semantic_score: None,
+            });
+            results.push((skill, 1.0));
+        }
+        return Ok(RankedSearch {
+            results,
+            explanations,
+            config: RrfConfig::with_weights(0.0, 0.0),
+            filter_audit: audit,
+            search_ctx: SearchContext::default(),
+            search_type: "exact_alias",
+        });
+    }
 
-    // Convert to (id, score) format
-    let bm25_results: Vec<(String, f32)> = bm25_candidates
-        .iter()
+    // A rare tag or a large set of deprecated skills can hide every eligible
+    // hit in the initial window. Expand only when that window was exhausted.
+    let mut fetch_limit = args.limit.saturating_mul(50);
+    loop {
+        let ranked = match args.search_type.as_str() {
+            "semantic" => search_semantic(ctx, args, filters, fetch_limit, cwd)?,
+            "bm25" => search_bm25(ctx, args, filters, fetch_limit, cwd)?,
+            _ if ctx.config.search.use_embeddings => {
+                search_hybrid(ctx, args, filters, fetch_limit, cwd)?
+            }
+            _ => search_bm25(ctx, args, filters, fetch_limit, cwd)?,
+        };
+        let next = fetch_limit.saturating_mul(2);
+        if ranked.results.len() >= args.limit
+            || ranked.filter_audit.total_before < fetch_limit
+            || next == fetch_limit
+        {
+            return Ok(ranked);
+        }
+        fetch_limit = next;
+    }
+}
+
+/// User-managed aliases live in SQLite independently of indexed skill metadata.
+fn exact_alias(ctx: &AppContext, query: &str) -> Result<Option<SkillRecord>> {
+    if let Some(alias) = ctx.db.resolve_alias(query)? {
+        return ctx.db.get_skill(&alias.canonical_id);
+    }
+    Ok(None)
+}
+
+/// Ranked lexical (BM25) candidates for the CLI search path.
+///
+/// Prefers the Tantivy BM25 index (`ctx.search`), which ranks by true BM25
+/// relevance across name/description/body/tags/aliases — the same engine the
+/// MCP server uses. Falls back to the SQLite substring scan only when the
+/// index is unavailable: never built / empty (e.g. a state dir produced by an
+/// older binary) or erroring (corrupt segment, unparsable query syntax). The
+/// fallback assigns descending pseudo-scores so downstream RRF fusion still
+/// sees a rank ordering (issue #144).
+fn bm25_ranked(
+    ctx: &AppContext,
+    query: &str,
+    layer_filter: Option<&str>,
+    fetch_limit: usize,
+) -> Result<Vec<(String, f32)>> {
+    if fetch_limit == 0 {
+        return Ok(Vec::new());
+    }
+    if ctx.search.is_empty() {
+        debug!(
+            target: "search",
+            "bm25: tantivy index empty; falling back to substring scan"
+        );
+    } else {
+        let fetch_limit = fetch_limit.min(ctx.search.num_docs() as usize);
+        let search_res = if let Some(layer) = layer_filter {
+            ctx.search.search_with_layer(query, layer, fetch_limit)
+        } else {
+            ctx.search.search(query, fetch_limit)
+        };
+        match search_res {
+            Ok(hits) => {
+                debug!(target: "search", backend = "tantivy", hits = hits.len(), "bm25 candidates");
+                return Ok(hits.into_iter().map(|r| (r.skill_id, r.score)).collect());
+            }
+            Err(err) => {
+                debug!(
+                    target: "search",
+                    error = %err,
+                    "bm25: tantivy search failed; falling back to substring scan"
+                );
+            }
+        }
+    }
+
+    let candidates = ctx.db.search_fts(query, fetch_limit)?;
+    debug!(target: "search", backend = "substring", hits = candidates.len(), "bm25 candidates");
+    Ok(candidates
+        .into_iter()
         .enumerate()
-        .map(|(i, c)| (c.id.clone(), 1.0 / (i + 1) as f32)) // Convert rank to pseudo-score
-        .collect();
+        .map(|(i, c)| (c.id, 1.0 / (i + 1) as f32)) // Convert rank to pseudo-score
+        .collect())
+}
 
-    // RRF fusion
-    let config = RrfConfig::with_weights(
+fn search_hybrid(
+    ctx: &AppContext,
+    args: &SearchArgs,
+    filters: &SearchFilters,
+    fetch_limit: usize,
+    cwd: Option<&std::path::Path>,
+) -> Result<RankedSearch> {
+    // Lexical retrieval is layer-scoped, so cached candidates must be as well.
+    let layer = filters.layer.map_or("", |layer| layer.as_str());
+    let query_cache_key = format!("{layer}\0{}", args.query);
+
+    let default_k = RrfConfig::with_k(60.0).k;
+    let mut config = RrfConfig::with_weights(
         ctx.config.search.bm25_weight,
         ctx.config.search.semantic_weight,
     );
-    let fused = fuse_simple(&bm25_results, &semantic_results, &config);
+    config.k = default_k;
 
-    // Fetch full skill records and apply filters
-    let mut results = Vec::new();
-    for (skill_id, score) in fused {
-        // Optimization: Check metadata first
-        let candidate = if let Some(c) = bm25_candidates.iter().find(|c| c.id == skill_id) {
-            Some(c.clone())
-        } else {
-            ctx.db.get_skill_candidate(&skill_id)?
+    let fused: Vec<HybridResult> = if let Some(cached) =
+        ctx.cache.get_query(&query_cache_key, fetch_limit)
+    {
+        cached
+    } else {
+        // Hybrid callers can still search the lexical index when the
+        // configured vector backend is unavailable. Explicit semantic
+        // searches continue to surface the underlying error.
+        let backend = build_embedder(&ctx.config.search).and_then(|embedder| {
+            let embeddings = ctx
+                .db
+                .get_embeddings_for(embedder.identity(), embedder.dims())?;
+            Ok((embedder, embeddings))
+        });
+        let (embedder, all_embeddings) = match backend {
+            Ok(backend) => backend,
+            Err(err) => {
+                debug!(target: "search", error = %err, "semantic backend unavailable; using BM25");
+                return search_bm25(ctx, args, filters, fetch_limit, cwd);
+            }
         };
 
-        if let Some(candidate) = candidate {
-            let skill_tags = parse_tags_from_metadata(&candidate.metadata_json);
+        // BM25 search (Tantivy, with substring-scan fallback)
+        let bm25_results = bm25_ranked(
+            ctx,
+            &args.query,
+            filters.layer.map(|layer| layer.as_str()),
+            fetch_limit,
+        )?;
 
-            // Apply filters on metadata
-            if filters.matches(
-                &skill_tags,
-                &candidate.source_layer,
-                candidate.quality_score as f32,
-                candidate.is_deprecated,
-            ) {
-                // Only load full skill if it passes filters
-                if let Some(skill) = ctx.db.get_skill(&skill_id)? {
-                    results.push((skill, score));
-                }
+        let query_embedding = match ctx.cache.embed_query(embedder.as_ref(), &args.query) {
+            Ok(embedding) => embedding,
+            Err(err) => {
+                // An available provider can still fail for this request. Do
+                // not cache its failure or a lexical-only result as hybrid:
+                // the next request must be able to recover automatically.
+                debug!(target: "search", error = %err, "semantic request failed; using BM25");
+                return search_bm25(ctx, args, filters, fetch_limit, cwd);
             }
+        };
+
+        // Load the embeddings that live in the query vector's space
+        let mut vector_index = VectorIndex::new(embedder.dims());
+        for (id, embedding) in all_embeddings {
+            let _ = vector_index.insert(id, embedding);
         }
 
-        if results.len() >= args.limit {
+        // Semantic search. Only candidates with relevance evidence reach RRF; the
+        // feature-hash embedder is lexical, so it re-ranks but never adds hits.
+        let semantic_results = admit_semantic_candidates(
+            &bm25_results,
+            vector_index.search(&query_embedding, fetch_limit),
+            embedder.name() == "hash",
+        );
+
+        let fused = fuse_results(&bm25_results, &semantic_results, &config);
+        ctx.cache
+            .put_query(&query_cache_key, fetch_limit, fused.clone());
+        fused
+    };
+
+    let search_ctx = build_search_context(ctx, cwd);
+    let mut filter_audit = FilterResult::new(fused.len(), filters);
+
+    // Select by the score the caller will see. A context boost can promote
+    // a hit across the limit, so the unboosted top K is only a starting point.
+    let mut eligible = Vec::new();
+    let max_boost = search_ctx.max_boost();
+    let mut score_floor = f32::NEG_INFINITY;
+    for mut hit in fused {
+        if hit.score + max_boost < score_floor {
             break;
         }
-    }
-
-    display_results(ctx, &results, args, "hybrid")
-}
-
-fn search_bm25(ctx: &AppContext, args: &SearchArgs, filters: &SearchFilters) -> Result<()> {
-    // Increase limit to allow for filtering
-    let candidates = ctx.db.search_fts(&args.query, args.limit * 50)?;
-
-    let mut results = Vec::new();
-    for (i, candidate) in candidates.iter().enumerate() {
-        let skill_tags = parse_tags_from_metadata(&candidate.metadata_json);
-
-        if filters.matches(
-            &skill_tags,
+        let Some(candidate) = ctx.db.get_skill_candidate(&hit.skill_id)? else {
+            continue;
+        };
+        let tags = parse_tags_from_metadata(&candidate.metadata_json);
+        if !filter_audit.evaluate_candidate(
+            &tags,
             &candidate.source_layer,
             candidate.quality_score as f32,
             candidate.is_deprecated,
         ) {
-            if let Some(skill) = ctx.db.get_skill(&candidate.id)? {
-                let score = 1.0 / (i + 1) as f32;
-                results.push((skill, score));
+            continue;
+        }
+        hit.score += search_ctx.boost_for(&hit.skill_id, &tags);
+        eligible.push(hit);
+        if eligible.len() == args.limit {
+            if max_boost == 0.0 {
+                break;
+            }
+            // Later candidates must beat the lowest of these first K winners
+            // even after receiving the largest possible context adjustment.
+            score_floor = eligible
+                .iter()
+                .map(|r| r.score)
+                .fold(f32::INFINITY, f32::min);
+        }
+    }
+    eligible.sort_by(HybridResult::rank_order);
+    let mut results = Vec::new();
+    let mut explanations = Vec::new();
+    for hit in eligible {
+        if let Some(skill) = ctx.db.get_skill(&hit.skill_id)? {
+            if matches_skill_record(filters, &skill) {
+                results.push((skill, hit.score));
+                explanations.push(hit);
             }
         }
-
         if results.len() >= args.limit {
             break;
         }
     }
 
-    display_results(ctx, &results, args, "bm25")
+    Ok(RankedSearch {
+        results,
+        explanations,
+        config,
+        filter_audit,
+        search_ctx,
+        search_type: "hybrid",
+    })
 }
 
-fn search_semantic(ctx: &AppContext, args: &SearchArgs, filters: &SearchFilters) -> Result<()> {
-    let embedder = build_embedder(&ctx.config.search)?;
-    let query_embedding = embedder.embed(&args.query);
-
-    // Load embeddings
-    let mut vector_index = VectorIndex::new(embedder.dims());
-    let all_embeddings = ctx.db.get_all_embeddings()?;
-
-    for (id, embedding) in all_embeddings {
-        let _ = vector_index.insert(id, embedding);
-    }
-
-    // Search more to allow filtering
-    let search_results = vector_index.search(&query_embedding, args.limit * 50);
+fn search_bm25(
+    ctx: &AppContext,
+    args: &SearchArgs,
+    filters: &SearchFilters,
+    fetch_limit: usize,
+    cwd: Option<&std::path::Path>,
+) -> Result<RankedSearch> {
+    // Increase limit to allow for filtering
+    let ranked = bm25_ranked(
+        ctx,
+        &args.query,
+        filters.layer.map(|layer| layer.as_str()),
+        fetch_limit,
+    )?;
+    let mut filter_audit = FilterResult::new(ranked.len(), filters);
 
     let mut results = Vec::new();
-    for (skill_id, score) in search_results {
-        // Fetch metadata first
+    let mut explanations = Vec::new();
+    for (idx, (skill_id, score)) in ranked.into_iter().enumerate() {
         if let Some(candidate) = ctx.db.get_skill_candidate(&skill_id)? {
             let skill_tags = parse_tags_from_metadata(&candidate.metadata_json);
 
-            if filters.matches(
+            if filter_audit.evaluate_candidate(
                 &skill_tags,
                 &candidate.source_layer,
                 candidate.quality_score as f32,
                 candidate.is_deprecated,
             ) {
                 if let Some(skill) = ctx.db.get_skill(&skill_id)? {
-                    results.push((skill, score));
+                    if matches_skill_record(filters, &skill) {
+                        results.push((skill, score));
+                        explanations.push(HybridResult {
+                            skill_id,
+                            score,
+                            bm25_rank: Some(idx + 1),
+                            semantic_rank: None,
+                            bm25_score: Some(score),
+                            semantic_score: None,
+                        });
+                    }
                 }
             }
         }
@@ -246,35 +448,285 @@ fn search_semantic(ctx: &AppContext, args: &SearchArgs, filters: &SearchFilters)
         }
     }
 
-    display_results(ctx, &results, args, "semantic")
+    Ok(RankedSearch {
+        results,
+        explanations,
+        config: RrfConfig::with_weights(ctx.config.search.bm25_weight, 0.0),
+        filter_audit,
+        search_ctx: if args.explain {
+            build_search_context(ctx, cwd)
+        } else {
+            SearchContext::default()
+        },
+        search_type: "bm25",
+    })
 }
 
-fn display_results(
+fn search_semantic(
     ctx: &AppContext,
-    results: &[(crate::storage::sqlite::SkillRecord, f32)],
     args: &SearchArgs,
-    search_type: &str,
-) -> Result<()> {
-    // Build SearchResults using the new formatter
-    let mut search_results = SearchResults::from_tuples(&args.query, search_type, results);
+    filters: &SearchFilters,
+    fetch_limit: usize,
+    cwd: Option<&std::path::Path>,
+) -> Result<RankedSearch> {
+    let embedder = build_embedder(&ctx.config.search)?;
+    let query_embedding = ctx.cache.embed_query(embedder.as_ref(), &args.query)?;
 
-    // Add snippets if requested
-    if args.snippets {
-        for (i, (skill, _)) in results.iter().enumerate() {
-            if !skill.body.is_empty() {
-                if let Some(snippet) = find_snippet(&skill.body, &args.query) {
-                    if i < search_results.results.len() {
-                        search_results.results[i].snippet = Some(snippet);
-                    }
-                }
+    // Load the embeddings that live in the query vector's space
+    let mut vector_index = VectorIndex::new(embedder.dims());
+    let all_embeddings = ctx
+        .db
+        .get_embeddings_for(embedder.identity(), embedder.dims())?;
+
+    for (id, embedding) in all_embeddings {
+        if let Some(q) = ctx.cache.get_embedding_quantized(&id, embedder.identity()) {
+            let _ = vector_index.insert_quantized(id, &q);
+        } else {
+            let _ = vector_index.insert(id.clone(), embedding);
+            if let Some(q) = vector_index.get_quantized(&id) {
+                ctx.cache
+                    .put_embedding_quantized(&id, embedder.identity(), q);
             }
         }
     }
 
-    // Use the new output format
-    println!("{}", search_results.format(ctx.output_format));
+    // Search more to allow filtering
+    let search_results = vector_index.search(&query_embedding, fetch_limit);
+    let mut filter_audit = FilterResult::new(search_results.len(), filters);
 
-    Ok(())
+    let mut results = Vec::new();
+    let mut explanations = Vec::new();
+    for (idx, (skill_id, score)) in search_results.into_iter().enumerate() {
+        // Fetch metadata first
+        if let Some(candidate) = ctx.db.get_skill_candidate(&skill_id)? {
+            let skill_tags = parse_tags_from_metadata(&candidate.metadata_json);
+
+            if filter_audit.evaluate_candidate(
+                &skill_tags,
+                &candidate.source_layer,
+                candidate.quality_score as f32,
+                candidate.is_deprecated,
+            ) {
+                if let Some(skill) = ctx.db.get_skill(&skill_id)? {
+                    if matches_skill_record(filters, &skill) {
+                        results.push((skill, score));
+                        explanations.push(HybridResult {
+                            skill_id,
+                            score,
+                            bm25_rank: None,
+                            semantic_rank: Some(idx + 1),
+                            bm25_score: None,
+                            semantic_score: Some(score),
+                        });
+                    }
+                }
+            }
+        }
+
+        if results.len() >= args.limit {
+            break;
+        }
+    }
+
+    Ok(RankedSearch {
+        results,
+        explanations,
+        config: RrfConfig::with_weights(0.0, ctx.config.search.semantic_weight),
+        filter_audit,
+        search_ctx: if args.explain {
+            build_search_context(ctx, cwd)
+        } else {
+            SearchContext::default()
+        },
+        search_type: "semantic",
+    })
+}
+
+fn build_search_context(ctx: &AppContext, cwd: Option<&std::path::Path>) -> SearchContext {
+    use crate::context::{DefaultDetector, ProjectDetector, ProjectMarker, ProjectType};
+    let cwd_path = cwd
+        .map(std::path::Path::to_path_buf)
+        .or_else(|| std::env::current_dir().ok());
+    let tech_stack = cwd_path
+        .as_deref()
+        .map(|dir| {
+            let mut detector = DefaultDetector::new();
+            detector.add_marker(ProjectMarker::new(
+                "rust-toolchain.toml",
+                ProjectType::Rust,
+                0.9,
+            ));
+            detector
+                .detect(dir)
+                .into_iter()
+                .map(|d| d.project_type.name().to_lowercase())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let recent_skills = ctx.db.get_recent_skill_ids(5).unwrap_or_default();
+    SearchContext {
+        cwd: cwd_path.map(|p| p.display().to_string()),
+        recent_skills,
+        tech_stack,
+    }
+}
+
+fn explained_payload(
+    ctx: &AppContext,
+    args: &SearchArgs,
+    ranked: &RankedSearch,
+) -> serde_json::Value {
+    let RankedSearch {
+        results,
+        explanations,
+        config,
+        filter_audit,
+        search_ctx,
+        search_type,
+    } = ranked;
+    let items: Vec<serde_json::Value> = results
+        .iter()
+        .zip(explanations.iter())
+        .map(|((skill, score), exp)| {
+            let bm25_rrf = exp
+                .bm25_rank
+                .map(|r| config.bm25_weight / (config.k + r as f32))
+                .unwrap_or(0.0);
+            let semantic_rrf = exp
+                .semantic_rank
+                .map(|r| config.semantic_weight / (config.k + r as f32))
+                .unwrap_or(0.0);
+            let skill_tags = parse_tags_from_metadata(&skill.metadata_json);
+            let context_boost = if ranked.search_type == "hybrid" {
+                search_ctx.boost_for(&skill.id, &skill_tags)
+            } else {
+                0.0
+            };
+            serde_json::json!({
+                "id": skill.id,
+                "name": skill.name,
+                "description": skill.description,
+                "score": score,
+                "layer": skill.source_layer,
+                "quality_score": skill.quality_score,
+                "explanation": {
+                    "bm25_rank": exp.bm25_rank,
+                    "bm25_score": exp.bm25_score,
+                    "bm25_rrf_contribution": bm25_rrf,
+                    "semantic_rank": exp.semantic_rank,
+                    "semantic_score": exp.semantic_score,
+                    "semantic_rrf_contribution": semantic_rrf,
+                    "context_boost": context_boost,
+                    "rrf_k": config.k,
+                    "bm25_weight": config.bm25_weight,
+                    "semantic_weight": config.semantic_weight,
+                }
+            })
+        })
+        .collect();
+    let cache_stats = ctx.cache.stats();
+    let (query_cache_size, embedding_cache_size, fingerprint_cache_size) = ctx.cache.sizes();
+    serde_json::json!({
+        "status": "ok",
+        "query": args.query,
+        "search_type": search_type,
+        "count": items.len(),
+        "filter_audit": filter_audit,
+        "search_context": search_ctx,
+        "cache": {
+            "query_hit_rate": cache_stats.query_hit_rate(),
+            "embedding_hit_rate": cache_stats.embedding_hit_rate(),
+            "fingerprint_hit_rate": cache_stats.fingerprint_hit_rate(),
+            "sizes": {
+                "query": query_cache_size,
+                "embedding": embedding_cache_size,
+                "fingerprint": fingerprint_cache_size,
+            }
+        },
+        "results": items,
+    })
+}
+
+fn display_explained_results(ctx: &AppContext, args: &SearchArgs, ranked: &RankedSearch) {
+    let RankedSearch {
+        results,
+        explanations,
+        config,
+        filter_audit,
+        search_type,
+        ..
+    } = ranked;
+
+    let cache_stats = ctx.cache.stats();
+    let (query_cache_size, embedding_cache_size, fingerprint_cache_size) = ctx.cache.sizes();
+    println!(
+        "Search Explain for '{}' (mode: {}, k={}, bm25_w={:.2}, sem_w={:.2}):",
+        args.query, search_type, config.k, config.bm25_weight, config.semantic_weight
+    );
+    println!(
+        "  Filter Audit: before={}, passed={}, filtered=(tags={}, layer={}, quality={}, deprecated={})",
+        filter_audit.total_before,
+        filter_audit.total_after,
+        filter_audit.filtered_by_tags,
+        filter_audit.filtered_by_layer,
+        filter_audit.filtered_by_quality,
+        filter_audit.filtered_by_deprecated
+    );
+    println!(
+        "  Cache: entries=(q={}, emb={}, fp={}), hit_rates=(q={:.1}%, emb={:.1}%, fp={:.1}%)",
+        query_cache_size,
+        embedding_cache_size,
+        fingerprint_cache_size,
+        cache_stats.query_hit_rate() * 100.0,
+        cache_stats.embedding_hit_rate() * 100.0,
+        cache_stats.fingerprint_hit_rate() * 100.0
+    );
+    for ((skill, score), exp) in results.iter().zip(explanations.iter()) {
+        let bm25_rrf = exp
+            .bm25_rank
+            .map(|r| config.bm25_weight / (config.k + r as f32))
+            .unwrap_or(0.0);
+        let semantic_rrf = exp
+            .semantic_rank
+            .map(|r| config.semantic_weight / (config.k + r as f32))
+            .unwrap_or(0.0);
+        println!("  - {} ({}) [score: {:.4}]", skill.id, skill.name, score);
+        println!(
+            "    BM25: rank={:?}, raw={:?}, rrf={:.4} | Semantic: rank={:?}, raw={:?}, rrf={:.4}",
+            exp.bm25_rank,
+            exp.bm25_score,
+            bm25_rrf,
+            exp.semantic_rank,
+            exp.semantic_score,
+            semantic_rrf
+        );
+    }
+}
+
+fn format_results(args: &SearchArgs, ranked: &RankedSearch, format: OutputFormat) -> String {
+    let results = &ranked.results;
+    let search_type = ranked.search_type;
+    let start = std::time::Instant::now();
+
+    // Build SearchResults using the formatter
+    let mut search_results = if args.snippets {
+        let mut sr = SearchResults::new(&args.query, search_type);
+        for (skill, score) in results {
+            if !skill.body.is_empty()
+                && let Some(snippet) = find_snippet(&skill.body, &args.query)
+            {
+                sr.add_result_with_snippet(skill.clone(), *score, snippet);
+            } else {
+                sr.add_result(skill.clone(), *score);
+            }
+        }
+        sr
+    } else {
+        SearchResults::from_tuples(&args.query, search_type, results)
+    };
+    search_results = search_results.with_duration(start.elapsed().as_millis() as u64);
+
+    search_results.format(format)
 }
 
 fn parse_tags_from_metadata(metadata_json: &str) -> Vec<String> {

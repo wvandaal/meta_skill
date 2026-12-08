@@ -56,6 +56,97 @@ fn parse_diff_flags() {
 }
 
 #[test]
+fn parse_version_history_and_limit() {
+    match parse(&["version", "history", "retired-skill", "--limit", "5"]) {
+        Commands::Version(args) => match args.command {
+            commands::version::VersionCommand::History(history) => {
+                assert_eq!(history.skill, "retired-skill");
+                assert_eq!(history.limit, 5);
+            }
+            other => panic!("unexpected version command: {other:?}"),
+        },
+        other => panic!("unexpected command: {other:?}"),
+    }
+    for limit in ["0", "1001"] {
+        assert!(
+            Cli::try_parse_from(["ms", "version", "history", "skill", "--limit", limit]).is_err()
+        );
+    }
+}
+
+#[test]
+fn parse_version_diff_archive_revisions() {
+    for (argv, expected_to) in [
+        (vec!["version", "diff", "skill", "HEAD~1"], "HEAD"),
+        (
+            vec!["version", "diff", "skill", "HEAD~1", "HEAD~2"],
+            "HEAD~2",
+        ),
+    ] {
+        match parse(&argv) {
+            Commands::Version(args) => match args.command {
+                commands::version::VersionCommand::Diff(diff) => {
+                    assert_eq!(diff.skill, "skill");
+                    assert_eq!(diff.from, "HEAD~1");
+                    assert_eq!(diff.to, expected_to);
+                }
+                other => panic!("unexpected version command: {other:?}"),
+            },
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn parse_version_restore_requires_a_revision_and_explicit_application() {
+    for approve in [false, true] {
+        let mut argv = vec!["version", "restore", "retired-skill", "HEAD~2"];
+        if approve {
+            argv.push("--approve");
+        }
+        match parse(&argv) {
+            Commands::Version(args) => match args.command {
+                commands::version::VersionCommand::Restore(restore) => {
+                    assert_eq!(restore.skill, "retired-skill");
+                    assert_eq!(restore.revision, "HEAD~2");
+                    assert_eq!(restore.approve, approve);
+                }
+                other => panic!("unexpected version command: {other:?}"),
+            },
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+    assert!(Cli::try_parse_from(["ms", "version", "restore", "skill"]).is_err());
+}
+
+#[test]
+fn parse_mcp_transport_selection() {
+    for (flags, http, tcp) in [
+        (vec![], None, None),
+        (vec!["--port", "0"], Some(0), None),
+        (vec!["--tcp-port", "9847"], None, Some(9847)),
+    ] {
+        let mut args = vec!["mcp", "serve"];
+        args.extend(flags);
+        match parse(&args) {
+            Commands::Mcp(args) => match args.command {
+                commands::mcp::McpCommand::Serve(serve) => {
+                    assert_eq!(serve.port, http);
+                    assert_eq!(serve.tcp_port, tcp);
+                }
+                other => panic!("unexpected MCP command: {other:?}"),
+            },
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+    assert!(
+        Cli::try_parse_from(["ms", "mcp", "serve", "--port", "8080", "--tcp-port", "9847"])
+            .is_err()
+    );
+    assert!(Cli::try_parse_from(["ms", "mcp", "serve", "--port", "65536"]).is_err());
+}
+
+#[test]
 fn parse_fmt_flags() {
     match parse(&["fmt", "skill-a", "skill-b", "--check", "--diff"]) {
         Commands::Fmt(args) => {
@@ -294,8 +385,16 @@ fn parse_update_args() {
 fn parse_validate_args() {
     match parse(&["validate", "skill-a", "--ubs"]) {
         Commands::Validate(args) => {
-            assert_eq!(args.skill, "skill-a");
+            assert_eq!(args.skill.as_deref(), Some("skill-a"));
             assert!(args.ubs);
+            assert!(!args.all);
+        }
+        other => panic!("unexpected command: {other:?}"),
+    }
+    match parse(&["validate", "--all"]) {
+        Commands::Validate(args) => {
+            assert!(args.skill.is_none());
+            assert!(args.all);
         }
         other => panic!("unexpected command: {other:?}"),
     }

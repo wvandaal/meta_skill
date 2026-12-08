@@ -12,8 +12,24 @@ use crate::security::SafetyGate;
 
 use super::types::{CreateIssueRequest, Issue, IssueStatus, UpdateIssueRequest, WorkFilter};
 use super::version::{
-    BeadsVersion, MINIMUM_SUPPORTED_VERSION, RECOMMENDED_VERSION, VersionCompatibility,
+    BeadsFlavor, BeadsVersion, MINIMUM_SUPPORTED_BR_VERSION, MINIMUM_SUPPORTED_VERSION,
+    RECOMMENDED_BR_VERSION, RECOMMENDED_VERSION, VersionCompatibility,
 };
+
+/// Resolve the beads CLI binary to invoke.
+///
+/// The fleet standardized on `br` (beads_rust); the legacy Go `bd` is kept only
+/// as a fallback. Prefers `br` on `PATH`, then `bd`, and defaults to `br` if
+/// neither resolves (so error messages reference the current tool).
+#[must_use]
+pub fn resolve_beads_binary() -> PathBuf {
+    for candidate in ["br", "bd"] {
+        if which::which(candidate).is_ok() {
+            return PathBuf::from(candidate);
+        }
+    }
+    PathBuf::from("br")
+}
 
 /// Client for interacting with the beads (bd) issue tracker.
 #[derive(Debug, Clone)]
@@ -36,7 +52,7 @@ impl BeadsClient {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            bd_bin: PathBuf::from("bd"),
+            bd_bin: resolve_beads_binary(),
             work_dir: None,
             env: HashMap::new(),
             safety: None,
@@ -114,40 +130,66 @@ impl BeadsClient {
         }
     }
 
-    /// Get the parsed bd version.
-    pub fn version_semver(&self) -> Result<BeadsVersion> {
+    /// Get the parsed beads version together with the detected flavor.
+    ///
+    /// Prefers the structured `version --json` output; `br` carries Rust build
+    /// metadata (`rust_version`) that lets us distinguish it from legacy `bd`.
+    /// Falls back to the human-readable `--version` line ("br 0.2.15" / "bd ...").
+    fn version_info(&self) -> Result<(BeadsVersion, BeadsFlavor)> {
         if let Ok(output) = self.run_command(&["version", "--json"]) {
             if let Ok(info) = serde_json::from_slice::<serde_json::Value>(&output) {
                 if let Some(version_str) = info.get("version").and_then(|v| v.as_str()) {
-                    return BeadsVersion::parse(version_str);
+                    let version = BeadsVersion::parse(version_str)?;
+                    // br's structured version embeds Rust toolchain metadata; bd does not.
+                    let flavor = if info.get("rust_version").is_some() {
+                        BeadsFlavor::Br
+                    } else {
+                        BeadsFlavor::Bd
+                    };
+                    return Ok((version, flavor));
                 }
             }
         }
 
         let raw = self
             .version()
-            .ok_or_else(|| MsError::BeadsUnavailable("bd version not available".to_string()))?;
-        BeadsVersion::parse(&raw)
+            .ok_or_else(|| MsError::BeadsUnavailable("beads version not available".to_string()))?;
+        let flavor = if raw.trim_start().to_ascii_lowercase().starts_with("br") {
+            BeadsFlavor::Br
+        } else {
+            BeadsFlavor::Bd
+        };
+        Ok((BeadsVersion::parse(&raw)?, flavor))
     }
 
-    /// Check if bd version is compatible with this client.
-    pub fn check_compatibility(&self) -> Result<VersionCompatibility> {
-        let version = self.version_semver()?;
+    /// Get the parsed beads version.
+    pub fn version_semver(&self) -> Result<BeadsVersion> {
+        Ok(self.version_info()?.0)
+    }
 
-        if version < *MINIMUM_SUPPORTED_VERSION {
+    /// Check if the beads version is compatible with this client.
+    ///
+    /// `br` (beads_rust) and `bd` (Go beads) version on independent lines, so the
+    /// minimum/recommended thresholds are chosen per detected flavor.
+    pub fn check_compatibility(&self) -> Result<VersionCompatibility> {
+        let (version, flavor) = self.version_info()?;
+        let (label, minimum, recommended) = match flavor {
+            BeadsFlavor::Br => ("br", *MINIMUM_SUPPORTED_BR_VERSION, *RECOMMENDED_BR_VERSION),
+            BeadsFlavor::Bd => ("bd", *MINIMUM_SUPPORTED_VERSION, *RECOMMENDED_VERSION),
+        };
+
+        if version < minimum {
             return Ok(VersionCompatibility::Unsupported {
                 error: format!(
-                    "bd {} is older than minimum supported {}. Please upgrade.",
-                    version, *MINIMUM_SUPPORTED_VERSION
+                    "{label} {version} is older than minimum supported {minimum}. Please upgrade."
                 ),
             });
         }
 
-        if version < *RECOMMENDED_VERSION {
+        if version < recommended {
             return Ok(VersionCompatibility::Partial {
                 warning: format!(
-                    "bd {} is older than recommended {}. Some features may not work.",
-                    version, *RECOMMENDED_VERSION
+                    "{label} {version} is older than recommended {recommended}. Some features may not work."
                 ),
             });
         }
@@ -195,17 +237,13 @@ impl BeadsClient {
         }
 
         let output = self.run_command(&args)?;
-        let issues: Vec<Issue> = serde_json::from_slice(&output)
-            .map_err(|e| MsError::BeadsUnavailable(format!("failed to parse list output: {e}")))?;
-        Ok(issues)
+        parse_issue_list(&output, "list")
     }
 
     /// List issues ready to work (open and unblocked).
     pub fn ready(&self) -> Result<Vec<Issue>> {
         let output = self.run_command(&["ready", "--json"])?;
-        let issues: Vec<Issue> = serde_json::from_slice(&output)
-            .map_err(|e| MsError::BeadsUnavailable(format!("failed to parse ready output: {e}")))?;
-        Ok(issues)
+        parse_issue_list(&output, "ready")
     }
 
     /// Get a specific issue by ID.
@@ -387,9 +425,26 @@ impl BeadsClient {
         Ok(())
     }
 
-    /// Sync beads state with git.
+    fn is_legacy_bd_binary(&self) -> bool {
+        self.bd_bin
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("bd") || n.eq_ignore_ascii_case("bd.exe"))
+    }
+
+    /// Sync beads state (flushes JSONL on `br` via `--flush-only`, or runs `bd sync` on legacy `bd`).
     pub fn sync(&self) -> Result<()> {
-        self.run_command(&["sync"])?;
+        if self.is_legacy_bd_binary() {
+            self.run_command(&["sync"])?;
+            Ok(())
+        } else {
+            self.sync_with_mode(SyncMode::FlushOnly)
+        }
+    }
+
+    /// Sync beads state with an explicit `br sync` mode.
+    pub fn sync_with_mode(&self, mode: SyncMode) -> Result<()> {
+        self.run_command(&["sync", mode.as_flag()])?;
         Ok(())
     }
 
@@ -438,12 +493,20 @@ impl BeadsClient {
     /// Check sync status without syncing.
     pub fn sync_status(&self) -> Result<SyncStatus> {
         let output = self.run_command(&["sync", "--status"])?;
-        let output_str = String::from_utf8_lossy(&output);
+        let output_lower = String::from_utf8_lossy(&output).to_ascii_lowercase();
 
-        // Parse the status output
-        if output_str.contains("no differences") || output_str.contains("up to date") {
+        // Parse the status output across both `br` and legacy `bd`
+        if output_lower.contains("no differences")
+            || output_lower.contains("up to date")
+            || output_lower.contains("in sync")
+            || output_lower.contains("dirty issues: 0")
+        {
             Ok(SyncStatus::Clean)
-        } else if output_str.contains("pending") || output_str.contains("uncommitted") {
+        } else if output_lower.contains("pending")
+            || output_lower.contains("uncommitted")
+            || output_lower.contains("out of sync")
+            || output_lower.contains("dirty issues:")
+        {
             Ok(SyncStatus::Dirty)
         } else {
             Ok(SyncStatus::Unknown)
@@ -518,7 +581,29 @@ impl super::mock::BeadsOperations for BeadsClient {
     }
 }
 
-/// Sync status for beads.
+/// Explicit sync mode for `br sync` (required since br v0.2.18).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncMode {
+    /// Export database state to `.beads/issues.jsonl` (`--flush-only`).
+    FlushOnly,
+    /// Import `.beads/issues.jsonl` into the database (`--import-only`).
+    ImportOnly,
+    /// Three-way merge between database and JSONL (`--merge`).
+    Merge,
+}
+
+impl SyncMode {
+    #[must_use]
+    pub const fn as_flag(self) -> &'static str {
+        match self {
+            Self::FlushOnly => "--flush-only",
+            Self::ImportOnly => "--import-only",
+            Self::Merge => "--merge",
+        }
+    }
+}
+
+/// Status of beads sync.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SyncStatus {
     /// No uncommitted changes
@@ -594,6 +679,30 @@ fn command_string(cmd: &Command) -> String {
     }
 }
 
+/// Parse a beads "list of issues" JSON payload.
+///
+/// `br` (beads_rust) 0.2.x wraps list-style output in an object
+/// (`{"issues":[...],"total":N,"limit":...,"offset":...,"has_more":...}`),
+/// whereas legacy `bd` emitted a bare JSON array. Accept both so the client
+/// works across the fleet's tooling regardless of which one is installed.
+fn parse_issue_list(output: &[u8], context: &str) -> Result<Vec<Issue>> {
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum ListPayload {
+        /// br 0.2.x: `{"issues":[...], ...}` (extra wrapper fields ignored).
+        Wrapped { issues: Vec<Issue> },
+        /// legacy bd: a bare `[...]` array.
+        Bare(Vec<Issue>),
+    }
+
+    let payload: ListPayload = serde_json::from_slice(output)
+        .map_err(|e| MsError::BeadsUnavailable(format!("failed to parse {context} output: {e}")))?;
+    Ok(match payload {
+        ListPayload::Wrapped { issues } => issues,
+        ListPayload::Bare(issues) => issues,
+    })
+}
+
 /// Classify beads errors into actionable categories.
 fn classify_beads_error(exit_code: i32, stderr: &str) -> MsError {
     let stderr_lower = stderr.to_lowercase();
@@ -631,7 +740,12 @@ mod tests {
     #[test]
     fn test_beads_client_creation() {
         let client = BeadsClient::new();
-        assert_eq!(client.bd_bin, PathBuf::from("bd"));
+        // The default binary is resolved (prefer `br`, fall back to `bd`).
+        let bin = client.bd_bin.as_path();
+        assert!(
+            bin == std::path::Path::new("br") || bin == std::path::Path::new("bd"),
+            "default beads binary should resolve to br or bd, got {bin:?}"
+        );
     }
 
     #[test]
@@ -710,42 +824,34 @@ mod integration_tests {
 
     use super::*;
     use crate::beads::{CreateIssueRequest, IssueStatus, IssueType, TestLogger};
+    use crate::test_utils::tool_gate::require_br;
 
     /// Test fixture that creates an isolated beads environment.
     ///
     /// SAFETY: Uses tempdir + BEADS_DB override to completely isolate tests.
     struct TestBeadsEnv {
         /// Temporary directory containing the test database
-        #[allow(dead_code)]
-        temp_dir: TempDir,
+        _temp_dir: TempDir,
         /// Directory where the project is initialized
         project_dir: PathBuf,
         /// Path to the test database
         db_path: PathBuf,
         /// Test logger for this environment
         log: TestLogger,
-        /// Whether bd was successfully initialized
-        #[allow(dead_code)]
-        initialized: bool,
     }
 
     impl TestBeadsEnv {
         /// Create a new isolated test environment.
         ///
-        /// Returns None if bd is not available.
-        fn new(test_name: &str) -> Option<Self> {
+        /// Panics loudly if `br`/`bd` is unavailable or `init` fails.
+        fn new(test_name: &str) -> Self {
             let mut log = TestLogger::new(test_name);
-
-            // Check if bd is available first
-            if !Command::new("bd")
-                .arg("--version")
-                .output()
-                .map(|o| o.status.success())
-                .unwrap_or(false)
-            {
-                log.warn("SKIP", "bd not available, skipping test", None);
-                return None;
-            }
+            let tool = require_br(test_name);
+            log.info(
+                "TOOL",
+                &format!("{} ({})", tool.binary.display(), tool.version),
+                None,
+            );
 
             let temp_dir = tempfile::tempdir().expect("Failed to create temp directory");
             let project_dir = temp_dir.path().join("testproj");
@@ -762,35 +868,34 @@ mod integration_tests {
             );
 
             // Initialize database using env var
-            let init_status = Command::new("bd")
+            let output = Command::new(&tool.binary)
                 .args(["init"])
                 .env("BEADS_DB", &db_path)
                 .current_dir(&project_dir)
-                .output();
+                .output()
+                .unwrap_or_else(|e| {
+                    panic!(
+                        "[{test_name}] Failed to run `{} init` ({}): {e}",
+                        tool.binary.display(),
+                        tool.version
+                    )
+                });
 
-            let initialized = match init_status {
-                Ok(output) if output.status.success() => {
-                    log.success("INIT", "Test database initialized", None);
-                    true
-                }
-                Ok(output) => {
-                    let stderr = String::from_utf8_lossy(&output.stderr);
-                    log.error("INIT", &format!("bd init failed: {}", stderr), None);
-                    return None;
-                }
-                Err(e) => {
-                    log.error("INIT", &format!("Failed to run bd: {}", e), None);
-                    return None;
-                }
-            };
+            assert!(
+                output.status.success(),
+                "[{test_name}] `{} init` failed ({}): {}",
+                tool.binary.display(),
+                tool.version,
+                String::from_utf8_lossy(&output.stderr)
+            );
+            log.success("INIT", "Test database initialized", None);
 
-            Some(TestBeadsEnv {
-                temp_dir,
+            TestBeadsEnv {
+                _temp_dir: temp_dir,
                 project_dir,
                 db_path,
                 log,
-                initialized,
-            })
+            }
         }
 
         /// Get a BeadsClient configured for this test environment.
@@ -821,15 +926,14 @@ mod integration_tests {
     }
 
     #[test]
+    #[ignore = "needs br"]
     fn test_is_available_with_real_bd() {
-        let Some(mut env) = TestBeadsEnv::new("test_is_available") else {
-            return; // Skip if bd not available
-        };
+        let mut env = TestBeadsEnv::new("test_is_available");
         let client = env.client();
 
         assert!(
             client.is_available(),
-            "bd should be available in test environment"
+            "br/bd should be available in test environment"
         );
         env.log()
             .success("VERIFY", "is_available() returns true", None);
@@ -849,10 +953,9 @@ mod integration_tests {
     }
 
     #[test]
+    #[ignore = "needs br"]
     fn test_full_issue_lifecycle() {
-        let Some(mut env) = TestBeadsEnv::new("test_full_lifecycle") else {
-            return;
-        };
+        let mut env = TestBeadsEnv::new("test_full_lifecycle");
         let client = env.client();
 
         // CREATE
@@ -912,10 +1015,9 @@ mod integration_tests {
     }
 
     #[test]
+    #[ignore = "needs br"]
     fn test_list_operations() {
-        let Some(mut env) = TestBeadsEnv::new("test_list_operations") else {
-            return;
-        };
+        let mut env = TestBeadsEnv::new("test_list_operations");
         let client = env.client();
 
         // Create variety of issues
@@ -1011,10 +1113,9 @@ mod integration_tests {
     }
 
     #[test]
+    #[ignore = "needs br"]
     fn test_dependency_operations() {
-        let Some(mut env) = TestBeadsEnv::new("test_dependencies") else {
-            return;
-        };
+        let mut env = TestBeadsEnv::new("test_dependencies");
         let client = env.client();
 
         // Create parent and child
@@ -1057,10 +1158,9 @@ mod integration_tests {
     }
 
     #[test]
+    #[ignore = "needs br"]
     fn test_error_handling_not_found() {
-        let Some(mut env) = TestBeadsEnv::new("test_errors") else {
-            return;
-        };
+        let mut env = TestBeadsEnv::new("test_errors");
         let client = env.client();
 
         // Test NotFound error - bd may return different error types for non-existent issues
@@ -1115,10 +1215,9 @@ mod integration_tests {
     }
 
     #[test]
+    #[ignore = "needs br"]
     fn test_performance_baseline() {
-        let Some(mut env) = TestBeadsEnv::new("test_performance") else {
-            return;
-        };
+        let mut env = TestBeadsEnv::new("test_performance");
         let client = env.client();
 
         // Create baseline data
@@ -1156,10 +1255,9 @@ mod integration_tests {
     }
 
     #[test]
+    #[ignore = "needs br"]
     fn test_create_with_labels() {
-        let Some(mut env) = TestBeadsEnv::new("test_labels") else {
-            return;
-        };
+        let mut env = TestBeadsEnv::new("test_labels");
         let client = env.client();
 
         let issue = client
@@ -1193,34 +1291,34 @@ mod integration_tests {
     }
 
     #[test]
+    #[ignore = "needs br"]
     fn test_version_check() {
         let mut log = TestLogger::new("test_version");
+        let tool = require_br("test_version_check");
 
         let client = BeadsClient::new();
-        if !client.is_available() {
-            log.warn("SKIP", "bd not available", None);
-            return;
-        }
+        assert!(client.is_available(), "br/bd should be available");
 
         let version = client.version();
         assert!(version.is_some(), "Should be able to get version");
 
         let version_str = version.unwrap();
-        log.info("VERSION", &format!("bd version: {}", version_str), None);
+        log.info("VERSION", &format!("beads version: {}", version_str), None);
         assert!(!version_str.is_empty(), "Version should not be empty");
+        assert_eq!(version_str, tool.version);
 
         log.success("VERSION", "Version check works", None);
     }
 
     #[test]
+    #[ignore = "needs br"]
     fn test_version_compatibility_check() {
         let mut log = TestLogger::new("test_version_compatibility");
+        let tool = require_br("test_version_compatibility_check");
+        log.info("TOOL", &tool.version, None);
 
         let client = BeadsClient::new();
-        if !client.is_available() {
-            log.warn("SKIP", "bd not available", None);
-            return;
-        }
+        assert!(client.is_available(), "br/bd should be available");
 
         let compat = client
             .check_compatibility()

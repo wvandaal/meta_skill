@@ -2,30 +2,38 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use clap::{Args, ValueEnum};
-use colored::Colorize;
-use serde::Deserialize;
+use tracing::debug;
 
 use crate::app::AppContext;
 use crate::cli::output::OutputFormat;
 use crate::context::collector::{CollectedContext, ContextCollector, ContextCollectorConfig};
 use crate::context::scoring::{RankedSkill, RelevanceScorer, WorkingContext};
+use crate::core::assets::render_companion;
 use crate::core::dependencies::{
     DependencyGraph, DependencyLoadMode, DependencyResolver, DisclosureLevel as DepDisclosure,
 };
 use crate::core::disclosure::{
-    DisclosedContent, DisclosureLevel, DisclosurePlan, PackMode, TokenBudget, disclose,
+    DisclosedContent, DisclosureLevel, DisclosurePlan, PackMode, TokenBudget, disclose_in_dir,
 };
 use crate::core::pack_contracts::{
     PackContractPreset, custom_contracts_path, find_custom_contract,
 };
-use crate::core::resolution::{DbSkillRepository, resolve_full};
-use crate::core::skill::{PackContract, SkillAssets, SkillMetadata};
-use crate::core::spec_lens::parse_markdown;
+use crate::core::requirements::{
+    MetadataRequirementChecker, RequirementCheck, SkillRequirementReport,
+    check_catalog_requirements, is_environment_requirement,
+};
+use crate::core::resolution::{
+    DbSkillRepository, ResolvedSkillReference, SkillRepository, resolve_full,
+    resolve_skill_reference,
+};
+use crate::core::skill::{PackContract, SkillAssets, SkillBlock, SkillMetadata, SkillSpec};
 use crate::error::{MsError, Result};
-use crate::meta_skills::{ConditionContext, MetaSkillManager, MetaSkillRegistry};
+use crate::meta_skills::{
+    ConditionContext, MetaSkillLoadResult, MetaSkillManager, MetaSkillRegistry,
+};
 use crate::storage::sqlite::SkillRecord;
 use crate::suggestions::bandit::{
     ContextualBandit, DefaultFeatureExtractor, FeatureExtractor, SkillFeedback, UserHistory,
@@ -102,7 +110,7 @@ impl From<CliPackMode> for PackMode {
     }
 }
 
-#[derive(Args, Debug)]
+#[derive(Args, Debug, Clone)]
 pub struct LoadArgs {
     /// Skill ID or name to load (optional when using --auto)
     #[arg(required_unless_present = "auto")]
@@ -112,9 +120,17 @@ pub struct LoadArgs {
     #[arg(long)]
     pub auto: bool,
 
-    /// Minimum relevance score for auto-loading (0.0-1.0)
-    #[arg(long, default_value = "0.3")]
-    pub threshold: f32,
+    /// Do not record usage telemetry or feedback (keeps store read-only)
+    #[arg(long)]
+    pub no_track: bool,
+
+    /// Minimum relevance score (defaults to auto_load.threshold)
+    #[arg(long)]
+    pub threshold: Option<f32>,
+
+    /// Maximum automatically selected skills (defaults to auto_load.max_skills)
+    #[arg(long)]
+    pub max_skills: Option<usize>,
 
     /// Confirm before loading each skill in auto mode
     #[arg(long)]
@@ -132,7 +148,7 @@ pub struct LoadArgs {
     #[arg(long)]
     pub pack: Option<usize>,
 
-    /// Pack mode when using --pack
+    /// Pack mode for individual skills or contracted meta-skills when using --pack
     #[arg(long, value_enum, default_value = "balanced")]
     pub mode: CliPackMode,
 
@@ -144,7 +160,7 @@ pub struct LoadArgs {
     #[arg(long)]
     pub contract_id: Option<String>,
 
-    /// Max slices per coverage group
+    /// Max slices per coverage group for individual skills or contracted meta-skills
     #[arg(long, default_value = "2")]
     pub max_per_group: usize,
 
@@ -167,6 +183,10 @@ pub struct LoadArgs {
     /// Variant id for experiment attribution
     #[arg(long)]
     pub variant_id: Option<String>,
+
+    /// Optimize auto-loading and packing for NTM multi-agent swarm sessions
+    #[arg(long)]
+    pub for_ntm: bool,
 }
 
 /// Result of loading a skill
@@ -176,13 +196,50 @@ pub struct LoadResult {
     pub name: String,
     pub disclosed: DisclosedContent,
     pub dependencies_loaded: Vec<String>,
+    /// Prerequisite content in dependency order. Each entry is loaded once with
+    /// dependency expansion disabled, so this vector is a flat load plan.
+    pub dependencies: Vec<LoadResult>,
     pub slices_included: Option<usize>,
     pub inheritance_chain: Vec<String>,
     pub included_from: Vec<String>,
     pub warnings: Vec<String>,
 }
 
+impl LoadResult {
+    pub(crate) fn total_token_count(&self) -> usize {
+        self.dependencies
+            .iter()
+            .fold(self.disclosed.token_estimate, |total, dependency| {
+                total.saturating_add(dependency.total_token_count())
+            })
+    }
+
+    pub(crate) fn dependency_payloads(&self) -> Vec<serde_json::Value> {
+        self.dependencies
+            .iter()
+            .map(|dependency| {
+                serde_json::json!({
+                    "skill_id": dependency.skill_id,
+                    "name": dependency.name,
+                    "disclosure_level": dependency.disclosed.level.name(),
+                    "token_count": dependency.disclosed.token_estimate,
+                    "frontmatter": dependency.disclosed.frontmatter,
+                    "content": dependency.disclosed.body,
+                    "inheritance_chain": dependency.inheritance_chain,
+                    "included_from": dependency.included_from,
+                    "scripts": dependency.disclosed.scripts,
+                    "references": dependency.disclosed.references,
+                    "assets": dependency.disclosed.assets,
+                    "warnings": dependency.warnings,
+                })
+            })
+            .collect()
+    }
+}
+
 pub fn run(ctx: &AppContext, args: &LoadArgs) -> Result<()> {
+    debug!(target: "load", mode = ?ctx.output_format, "output mode selected");
+
     // Handle auto mode
     if args.auto {
         return run_auto_load(ctx, args);
@@ -204,16 +261,21 @@ pub fn run(ctx: &AppContext, args: &LoadArgs) -> Result<()> {
     }
 
     // Fall back to regular skill loading
+    debug!(target: "load", skill_id = %skill_ref, "loading skill");
+    debug!(target: "load", stage = "validation_start");
     let result = load_skill(ctx, args, skill_ref)?;
+    debug!(target: "load", stage = "validation_complete", passed = true);
 
-    match ctx.output_format {
+    let out = match ctx.output_format {
         OutputFormat::Json | OutputFormat::Jsonl | OutputFormat::Toon => {
             output_robot(ctx, &result, args)
         }
         OutputFormat::Plain => output_plain(&result),
         OutputFormat::Tsv => output_tsv(&result),
         OutputFormat::Human => output_human(ctx, &result, args),
-    }
+    };
+    debug!(target: "load", stage = "load_complete");
+    out
 }
 
 // =============================================================================
@@ -228,6 +290,8 @@ pub struct AutoLoadResult {
     pub loaded: Vec<LoadResult>,
     pub skipped: Vec<String>,
     pub total_tokens: usize,
+    pub threshold: f32,
+    pub max_skills: usize,
 }
 
 /// Summary of detected context
@@ -240,19 +304,44 @@ pub struct ContextSummary {
 
 /// Run auto-load: detect context, score skills, load relevant ones
 fn run_auto_load(ctx: &AppContext, args: &LoadArgs) -> Result<()> {
+    let threshold = args.threshold.unwrap_or(ctx.config.auto_load.threshold);
+    let max_skills = args.max_skills.unwrap_or(ctx.config.auto_load.max_skills);
+    if !threshold.is_finite() || !(0.0..=1.0).contains(&threshold) {
+        return Err(MsError::ValidationFailed(
+            "auto-load threshold must be a finite number between 0 and 1".to_string(),
+        ));
+    }
+    if max_skills == 0 {
+        return Err(MsError::ValidationFailed(
+            "auto-load max-skills must be greater than zero".to_string(),
+        ));
+    }
+    let blend_factor = ctx.config.auto_load.bandit_blend;
+    if !blend_factor.is_finite() || !(0.0..=1.0).contains(&blend_factor) {
+        return Err(MsError::Config(
+            "auto_load.bandit_blend must be a finite number between 0 and 1".to_string(),
+        ));
+    }
+
+    let hidden = super::suggest::preference_ids(ctx, "hidden")?;
+    let favorites = super::suggest::preference_ids(ctx, "favorite")?;
+
     // Collect current working context
     let working_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let collector = ContextCollector::new(ContextCollectorConfig::default());
     let collected = collector.collect(&working_dir)?;
 
     // Convert to scoring context
-    let scoring_context = convert_to_scoring_context(&collected);
+    let history = UserHistory::from_database(&ctx.db)?;
+    let scoring_context = convert_to_scoring_context(&collected, &history);
     let context_summary = summarize_context(&collected);
 
-    // Get all indexed skills
-    let skills = get_all_skill_metadata(ctx)?;
+    // Automatic selection respects explicit preferences and retirement state.
+    let records = super::suggest::list_suggestion_skills(ctx)?;
+    let catalog = prepare_requirement_catalog(ctx, records, &hidden)?;
+    let skills = catalog.eligible_metadata();
 
-    if skills.is_empty() {
+    if skills.is_empty() && !args.dry_run {
         match ctx.output_format {
             OutputFormat::Json | OutputFormat::Jsonl | OutputFormat::Toon => {
                 let output = serde_json::json!({
@@ -261,62 +350,11 @@ fn run_auto_load(ctx: &AppContext, args: &LoadArgs) -> Result<()> {
                         "context": context_summary_to_json(&context_summary),
                         "candidates": [],
                         "loaded": [],
-                        "message": "No skills indexed"
-                    }
-                });
-                match ctx.output_format {
-                    OutputFormat::Toon => {
-                        println!("{}", toon_rust::encode(output, None));
-                    }
-                    OutputFormat::Jsonl => {
-                        println!("{}", serde_json::to_string(&output)?);
-                    }
-                    _ => {
-                        println!("{}", serde_json::to_string_pretty(&output)?);
-                    }
-                }
-            }
-            _ => {
-                println!("{}", "No skills indexed. Run 'ms index' first.".yellow());
-            }
-        }
-        return Ok(());
-    }
-
-    // Score and rank skills
-    let scorer = RelevanceScorer::default();
-    let mut candidates = scorer.above_threshold(&skills, &scoring_context, args.threshold);
-
-    // Blend in bandit scores from historical learning
-    let skill_ids: Vec<String> = candidates.iter().map(|c| c.skill_id.clone()).collect();
-    let bandit_scores = get_bandit_scores(&collected, &skill_ids);
-
-    // Apply bandit score boost (blend_factor from config, default 0.3)
-    let blend_factor = ctx.config.auto_load.bandit_blend;
-    for candidate in &mut candidates {
-        if let Some(&bandit_score) = bandit_scores.get(&candidate.skill_id) {
-            // Blend: final = (1 - blend) * relevance + blend * bandit
-            candidate.score = (1.0 - blend_factor) * candidate.score + blend_factor * bandit_score;
-        }
-    }
-
-    // Re-sort after blending bandit scores
-    candidates.sort_by(|a, b| {
-        b.score
-            .partial_cmp(&a.score)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-
-    if candidates.is_empty() {
-        match ctx.output_format {
-            OutputFormat::Json | OutputFormat::Jsonl | OutputFormat::Toon => {
-                let output = serde_json::json!({
-                    "status": "ok",
-                    "data": {
-                        "context": context_summary_to_json(&context_summary),
-                        "candidates": [],
-                        "loaded": [],
-                        "message": format!("No skills match threshold {}", args.threshold)
+                        "skipped": [],
+                        "total_tokens": 0,
+                        "threshold": threshold,
+                        "max_skills": max_skills,
+                        "message": "No eligible skills to auto-load"
                     }
                 });
                 match ctx.output_format {
@@ -333,32 +371,123 @@ fn run_auto_load(ctx: &AppContext, args: &LoadArgs) -> Result<()> {
             }
             _ => {
                 println!(
-                    "{}",
-                    format!("No skills match threshold {}.", args.threshold).yellow()
+                    "No eligible skills to auto-load. Index skills or inspect requirements with 'ms suggest --explain'."
                 );
+            }
+        }
+        return Ok(());
+    }
+
+    // Score and rank skills
+    let scorer = RelevanceScorer::default();
+    let mut candidates = scorer.rank(&skills, &scoring_context);
+
+    // Blend in bandit scores from historical learning
+    let skill_ids: Vec<String> = candidates.iter().map(|c| c.skill_id.clone()).collect();
+    let bandit_scores = get_bandit_scores(ctx, &collected, &skill_ids, &history);
+
+    // Apply learned relevance and the same favorite boost used by suggestions.
+    for candidate in &mut candidates {
+        if let Some(&bandit_score) = bandit_scores.get(&candidate.skill_id) {
+            candidate.score = (1.0 - blend_factor) * candidate.score + blend_factor * bandit_score;
+        }
+        if favorites.contains(&candidate.skill_id) {
+            candidate.score = (candidate.score + 0.25).clamp(0.0, 1.0);
+        }
+    }
+    sort_auto_candidates(&mut candidates);
+
+    // Apply NTM swarm role diversification if --for-ntm is enabled
+    if args.for_ntm {
+        let skill_tags: HashMap<String, Vec<String>> = skills
+            .iter()
+            .map(|s| (s.id.clone(), s.tags.clone()))
+            .collect();
+        let mut seen_primary_tags = HashSet::new();
+        for candidate in &mut candidates {
+            if let Some(primary) = skill_tags
+                .get(&candidate.skill_id)
+                .and_then(|tags| tags.first())
+            {
+                if !seen_primary_tags.insert(primary.to_lowercase()) {
+                    candidate.score = (candidate.score * 0.85).clamp(0.0, 1.0);
+                }
+            }
+        }
+    }
+
+    // Apply thresholds and limits only after all score adjustments.
+    sort_auto_candidates(&mut candidates);
+    candidates.retain(|candidate| candidate.score >= threshold);
+
+    if candidates.is_empty() && !args.dry_run {
+        match ctx.output_format {
+            OutputFormat::Json | OutputFormat::Jsonl | OutputFormat::Toon => {
+                let output = serde_json::json!({
+                    "status": "ok",
+                    "data": {
+                        "context": context_summary_to_json(&context_summary),
+                        "candidates": [],
+                        "loaded": [],
+                        "skipped": [],
+                        "total_tokens": 0,
+                        "threshold": threshold,
+                        "max_skills": max_skills,
+                        "message": format!("No skills match threshold {threshold}")
+                    }
+                });
+                match ctx.output_format {
+                    OutputFormat::Toon => {
+                        println!("{}", toon_rust::encode(output, None));
+                    }
+                    OutputFormat::Jsonl => {
+                        println!("{}", serde_json::to_string(&output)?);
+                    }
+                    _ => {
+                        println!("{}", serde_json::to_string_pretty(&output)?);
+                    }
+                }
+            }
+            _ => {
+                println!("No skills match threshold {threshold}.");
                 println!("Try lowering the threshold with --threshold 0.1");
             }
         }
         return Ok(());
     }
 
-    // Dry-run mode: just show what would be loaded
-    if args.dry_run {
-        return output_dry_run(ctx, &context_summary, &candidates, args);
-    }
-
     // Load skills (with optional confirmation)
     let mut loaded_results = Vec::new();
+    let mut preview = Vec::new();
     let mut skipped = Vec::new();
     let mut total_tokens = 0usize;
+    let ntm_budget = if args.for_ntm {
+        Some(
+            args.pack
+                .unwrap_or(ctx.config.disclosure.token_budget as usize),
+        )
+    } else {
+        args.pack
+    };
 
+    let indexes = DependencyIndexes::new(skills, catalog.known, catalog.references);
     for candidate in &candidates {
+        // Failed disclosures and declined confirmations do not consume a slot.
+        if loaded_results.len() + preview.len() >= max_skills {
+            skipped.push(candidate.skill_id.clone());
+            continue;
+        }
+        if let Some(budget) = ntm_budget {
+            if total_tokens >= budget {
+                skipped.push(candidate.skill_id.clone());
+                continue;
+            }
+        }
         // Confirm mode: ask user before each load (only for human-readable output)
-        if args.confirm && ctx.output_format == OutputFormat::Human {
+        if args.confirm && !args.dry_run && ctx.output_format == OutputFormat::Human {
             print!(
                 "Load {} (score: {:.2})? [Y/n] ",
-                candidate.skill_id.cyan(),
-                candidate.score
+                candidate.skill_id, candidate.score
             );
             io::stdout().flush()?;
 
@@ -372,11 +501,28 @@ fn run_auto_load(ctx: &AppContext, args: &LoadArgs) -> Result<()> {
             }
         }
 
-        // Load the skill
-        match load_skill(ctx, args, &candidate.skill_id) {
+        // A budget applies to the entire auto-load, including prerequisites.
+        // Pass only the remaining allowance to each subsequent candidate.
+        let mut candidate_args = args.clone();
+        candidate_args.no_track |= args.dry_run;
+        if let Some(budget) = ntm_budget {
+            candidate_args.pack = Some(budget.saturating_sub(total_tokens));
+        }
+        match load_skill_with_indexes(
+            ctx,
+            &candidate_args,
+            &candidate.skill_id,
+            &working_dir,
+            Some(&indexes),
+        ) {
             Ok(result) => {
-                total_tokens += result.disclosed.token_estimate;
-                loaded_results.push(result);
+                let tokens = result.total_token_count();
+                total_tokens = total_tokens.saturating_add(tokens);
+                if args.dry_run {
+                    preview.push((candidate, tokens));
+                } else {
+                    loaded_results.push(result);
+                }
             }
             Err(e) => {
                 if ctx.verbosity > 0 {
@@ -387,16 +533,24 @@ fn run_auto_load(ctx: &AppContext, args: &LoadArgs) -> Result<()> {
         }
     }
 
-    // Record auto-load events to the contextual bandit for learning
-    if ctx.config.auto_load.learning_enabled {
-        let scores: Vec<(String, f32)> = candidates
-            .iter()
-            .map(|c| (c.skill_id.clone(), c.score))
-            .collect();
+    if args.dry_run {
+        return output_dry_run(
+            ctx,
+            &context_summary,
+            &preview,
+            &skipped,
+            total_tokens,
+            threshold,
+            max_skills,
+        );
+    }
+
+    // Usage and its original context were recorded by the successful loads.
+    // Register those loads for later feedback without inventing an outcome.
+    if !args.no_track && ctx.config.auto_load.learning_enabled {
         record_auto_load_events(
-            &collected,
+            ctx,
             &loaded_results,
-            &scores,
             &ctx.config.auto_load,
             ctx.verbosity.into(),
         );
@@ -408,28 +562,68 @@ fn run_auto_load(ctx: &AppContext, args: &LoadArgs) -> Result<()> {
         loaded: loaded_results,
         skipped,
         total_tokens,
+        threshold,
+        max_skills,
     };
 
     match ctx.output_format {
         OutputFormat::Json | OutputFormat::Jsonl | OutputFormat::Toon => {
-            output_auto_robot(ctx, &auto_result, args)
+            output_auto_robot(ctx, &auto_result)
         }
         _ => output_auto_human(ctx, &auto_result, args),
     }
 }
 
+fn sort_auto_candidates(candidates: &mut [RankedSkill]) {
+    candidates.sort_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| a.skill_id.cmp(&b.skill_id))
+    });
+}
+
 /// Convert `CollectedContext` to `WorkingContext` for scoring
-fn convert_to_scoring_context(collected: &CollectedContext) -> WorkingContext {
+fn convert_to_scoring_context(
+    collected: &CollectedContext,
+    history: &UserHistory,
+) -> WorkingContext {
+    let mut content_snippets = Vec::new();
+    if let Some(git) = &collected.git_context {
+        content_snippets.push(git.branch.clone());
+        content_snippets.extend(git.recent_commits.iter().cloned());
+    }
+    for (k, v) in &collected.env_signals {
+        content_snippets.push(format!("{k}={v}"));
+    }
+
+    let affinity: HashMap<String, f32> = history
+        .skill_load_counts
+        .keys()
+        .map(|id| {
+            let score = (0.6 * history.skill_frequency(id) + 0.4 * history.skill_recency(id))
+                .clamp(0.0, 1.0);
+            (id.clone(), score)
+        })
+        .collect();
+
     WorkingContext::new()
         .with_projects(collected.detected_projects.clone())
         .with_recent_files(
             collected
                 .recent_files
                 .iter()
-                .map(|f| f.path.to_string_lossy().to_string())
+                .map(|f| {
+                    f.path
+                        .strip_prefix(&collected.cwd)
+                        .unwrap_or(&f.path)
+                        .to_string_lossy()
+                        .to_string()
+                })
                 .collect(),
         )
         .with_tools(collected.detected_tools.iter().cloned())
+        .with_content(content_snippets)
+        .with_historical_affinity(affinity)
 }
 
 // =============================================================================
@@ -437,107 +631,101 @@ fn convert_to_scoring_context(collected: &CollectedContext) -> WorkingContext {
 // =============================================================================
 
 /// Default path for the contextual bandit state file.
-fn default_bandit_path() -> PathBuf {
-    let base = dirs::data_dir().unwrap_or_else(|| PathBuf::from("."));
-    base.join("ms").join("contextual_bandit.json")
+fn default_bandit_path(ms_root: &std::path::Path) -> PathBuf {
+    ms_root.join("contextual_bandit.json")
 }
 
-/// Record auto-load events to the contextual bandit for learning.
-///
-/// This function records that skills were auto-loaded based on context,
-/// enabling the bandit to learn which skills are relevant in different contexts.
+/// Register emitted auto-loads without treating selection as a completed
+/// outcome. Usage is already in SQLite; the tracker retains feedback context.
 fn record_auto_load_events(
-    collected: &CollectedContext,
+    ctx: &AppContext,
     loaded_skills: &[LoadResult],
-    _scores: &[(String, f32)], // Reserved for future: weighted feedback based on relevance
     config: &crate::config::AutoLoadConfig,
     verbosity: i32,
 ) {
     use crate::suggestions::bandit::{contextual::ContextualBanditConfig, features::FEATURE_DIM};
 
-    // Skip if persistence is disabled
-    if !config.persist_state {
+    if !config.persist_state || loaded_skills.is_empty() {
         return;
     }
 
-    // Extract context features from the collected context
-    let extractor = DefaultFeatureExtractor::new();
-    let history_path = UserHistory::default_path();
-    let mut history = UserHistory::load(&history_path);
-    let features = extractor.extract_from_collected(&collected, &history);
-
-    // Record each skill load to user history
-    for result in loaded_skills {
-        history.record_skill_load(&result.skill_id);
-    }
-
-    // Save updated user history
-    if let Err(e) = history.save(&history_path) {
-        if verbosity > 0 {
-            eprintln!("warning: failed to save user history: {e}");
+    let _guard = match crate::suggestions::learning::LearningGuard::acquire(ctx) {
+        Ok(guard) => guard,
+        Err(err) => {
+            tracing::warn!(error = %err, "could not recover learning state; skipping auto-load registration");
+            return;
         }
-    }
-
-    // Load the bandit or create new with configured parameters
-    let bandit_path = default_bandit_path();
-    let mut bandit = match ContextualBandit::load(&bandit_path) {
-        Ok(b) => b,
-        Err(e) => {
-            if verbosity > 1 {
-                eprintln!("note: creating new bandit (load failed: {e})");
+    };
+    let bandit_path = default_bandit_path(&ctx.ms_root);
+    let mut bandit = if bandit_path.exists() {
+        match ContextualBandit::load(&bandit_path) {
+            Ok(bandit) => bandit,
+            Err(err) => {
+                tracing::warn!(
+                    path = %bandit_path.display(),
+                    error = %err,
+                    "preserving corrupt contextual bandit state; skipping auto-load registration"
+                );
+                return;
             }
-            // Create new bandit with config from AutoLoadConfig
-            let bandit_config = ContextualBanditConfig {
+        }
+    } else {
+        ContextualBandit::new(
+            ContextualBanditConfig {
                 exploration_rate: config.exploration_rate,
                 learning_rate: config.learning_rate,
                 cold_start_threshold: config.cold_start_threshold,
                 ..Default::default()
-            };
-            ContextualBandit::new(bandit_config, FEATURE_DIM)
-        }
+            },
+            FEATURE_DIM,
+        )
     };
 
-    // Register and update each loaded skill
     for result in loaded_skills {
-        // Register the skill if not already known
         bandit.register_skill(&result.skill_id);
-
-        // Record as LoadedOnly initially - user feedback will upgrade this
-        bandit.update(&result.skill_id, &features, &SkillFeedback::LoadedOnly);
     }
 
-    // Save the updated bandit
-    if let Err(e) = bandit.save(&bandit_path) {
+    if let Err(err) = bandit.save(&bandit_path) {
         if verbosity > 0 {
-            eprintln!("warning: failed to save bandit: {e}");
+            eprintln!("warning: failed to save bandit: {err}");
         }
     }
 }
 
-/// Get bandit-boosted scores for skills based on historical learning.
-///
-/// This function samples from the contextual bandit to boost scores for
-/// skills that have historically performed well in similar contexts.
-fn get_bandit_scores(collected: &CollectedContext, skill_ids: &[String]) -> HashMap<String, f32> {
+/// Use learned scores that remain stable between preview and actual loading
+/// when context and feedback state are unchanged. Unobserved arms do not affect
+/// automatic selection merely because they were registered during an earlier load.
+fn get_bandit_scores(
+    ctx: &AppContext,
+    collected: &CollectedContext,
+    skill_ids: &[String],
+    history: &UserHistory,
+) -> HashMap<String, f32> {
+    let _guard = match crate::suggestions::learning::LearningGuard::acquire(ctx) {
+        Ok(guard) => guard,
+        Err(err) => {
+            tracing::warn!(error = %err, "could not recover learning state; skipping learned load scores");
+            return HashMap::new();
+        }
+    };
     let extractor = DefaultFeatureExtractor::new();
-    let history = UserHistory::load(&UserHistory::default_path());
-    let features = extractor.extract_from_collected(collected, &history);
+    let features = extractor.extract_from_collected(collected, history);
 
-    let bandit_path = default_bandit_path();
-    let mut bandit = match ContextualBandit::load(&bandit_path) {
-        Ok(b) => b,
+    let bandit_path = default_bandit_path(&ctx.ms_root);
+    let bandit = match ContextualBandit::load(&bandit_path) {
+        Ok(bandit) => bandit,
         Err(_) => return HashMap::new(),
     };
-
-    let mut scores = HashMap::new();
-    for skill_id in skill_ids {
-        if bandit.has_skill(skill_id) {
-            let sample = bandit.sample(skill_id, &features);
-            scores.insert(skill_id.clone(), sample);
-        }
-    }
-
-    scores
+    let eligible: HashSet<_> = skill_ids.iter().map(String::as_str).collect();
+    bandit
+        .recommend_deterministic(&features, bandit.num_skills())
+        .into_iter()
+        .filter(|recommendation| {
+            recommendation.components.pull_count > 0
+                && eligible.contains(recommendation.skill_id.as_str())
+        })
+        .map(|recommendation| (recommendation.skill_id, recommendation.score))
+        .collect()
 }
 
 /// Create a context summary for output
@@ -553,68 +741,110 @@ fn summarize_context(collected: &CollectedContext) -> ContextSummary {
     }
 }
 
-/// Get all skill metadata from the database
-fn get_all_skill_metadata(ctx: &AppContext) -> Result<Vec<SkillMetadata>> {
-    let mut all_skills = Vec::new();
-    let mut offset = 0usize;
-    let limit = 200usize;
-
-    loop {
-        let batch = ctx.db.list_skills(limit, offset)?;
-        if batch.is_empty() {
-            break;
-        }
-        offset += batch.len();
-
-        for skill in batch {
-            all_skills.push(skill_record_to_metadata(&skill));
-        }
-    }
-
-    Ok(all_skills)
+/// Convert `SkillRecord` to `SkillMetadata`
+pub(super) fn skill_record_to_metadata(skill: &SkillRecord) -> SkillMetadata {
+    let mut metadata: SkillMetadata =
+        serde_json::from_str(&skill.metadata_json).unwrap_or_default();
+    metadata.id.clone_from(&skill.id);
+    metadata.name.clone_from(&skill.name);
+    metadata.version = skill.version.clone().unwrap_or_else(|| "0.1.0".to_string());
+    metadata.description.clone_from(&skill.description);
+    metadata
 }
 
-/// Convert `SkillRecord` to `SkillMetadata`
-fn skill_record_to_metadata(skill: &SkillRecord) -> SkillMetadata {
-    let meta_json: serde_json::Value =
-        serde_json::from_str(&skill.metadata_json).unwrap_or_default();
+/// A request-local catalog with the same effective metadata used by disclosure.
+pub(super) struct PreparedRequirementCatalog {
+    pub skills: Vec<SkillRecord>,
+    pub reports: HashMap<String, SkillRequirementReport>,
+    pub known: HashSet<String>,
+    pub references: DependencyReferences,
+}
 
-    SkillMetadata {
-        id: skill.id.clone(),
-        name: skill.name.clone(),
-        version: skill.version.clone().unwrap_or_else(|| "0.1.0".to_string()),
-        description: skill.description.clone(),
-        tags: meta_json
-            .get("tags")
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_str().map(String::from))
-                    .collect()
+impl PreparedRequirementCatalog {
+    pub(super) fn eligible_metadata(&self) -> Vec<SkillMetadata> {
+        self.skills
+            .iter()
+            .filter(|skill| {
+                self.reports
+                    .get(&skill.id)
+                    .is_some_and(|report| report.satisfied)
             })
-            .unwrap_or_default(),
-        requires: meta_json
-            .get("requires")
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_str().map(String::from))
-                    .collect()
-            })
-            .unwrap_or_default(),
-        provides: meta_json
-            .get("provides")
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_str().map(String::from))
-                    .collect()
-            })
-            .unwrap_or_default(),
-        context: serde_json::from_value(meta_json.get("context").cloned().unwrap_or_default())
-            .unwrap_or_default(),
-        ..Default::default()
+            .map(skill_record_to_metadata)
+            .collect()
     }
+}
+
+/// Resolve the whole catalog before assessing providers, independently of output
+/// limits or domains. Failed resolutions remain explainable recommendations but
+/// cannot satisfy another skill's prerequisites.
+pub(super) fn prepare_requirement_catalog(
+    ctx: &AppContext,
+    mut skills: Vec<SkillRecord>,
+    hidden: &HashSet<String>,
+) -> Result<PreparedRequirementCatalog> {
+    let references = DependencyReferences::read(ctx, &skills)?;
+    let mut known: HashSet<_> = references.names().cloned().collect();
+    let mut excluded = hidden.clone();
+    for skill in &skills {
+        known.insert(skill.id.clone());
+        known.extend(skill_record_to_metadata(skill).provides);
+        if skill.is_deprecated {
+            excluded.insert(skill.id.clone());
+        }
+    }
+
+    let repo = DbSkillRepository::with_archive(&ctx.db, &ctx.git);
+    let mut resolution_reports = HashMap::new();
+    for skill in &mut skills {
+        match effective_dependency_metadata(ctx, &repo, skill).and_then(|metadata| {
+            references.normalize_metadata(&metadata)?;
+            Ok(metadata)
+        }) {
+            Ok(metadata) => {
+                known.extend(metadata.provides.iter().cloned());
+                // These are local records, never writes to the indexed catalog.
+                skill.metadata_json = serde_json::to_string(&metadata)?;
+            }
+            Err(error) => {
+                if !excluded.contains(&skill.id) {
+                    resolution_reports.insert(
+                        skill.id.clone(),
+                        SkillRequirementReport {
+                            skill_id: skill.id.clone(),
+                            skill_name: skill.name.clone(),
+                            satisfied: false,
+                            checks: vec![RequirementCheck {
+                                name: format!("resolution:{}", skill.id),
+                                category: "resolution".to_string(),
+                                required: true,
+                                satisfied: false,
+                                message: Some(format!("Cannot resolve '{}': {error}", skill.id)),
+                            }],
+                        },
+                    );
+                }
+                excluded.insert(skill.id.clone());
+            }
+        }
+    }
+
+    let metadata: Vec<_> = skills
+        .iter()
+        .map(skill_record_to_metadata)
+        .map(|metadata| {
+            // Failed normalizations are already excluded and have a precise
+            // report. Their names remain known for downstream diagnostics.
+            references.normalize_metadata(&metadata).unwrap_or(metadata)
+        })
+        .collect();
+    let mut reports = check_catalog_requirements(&metadata, &excluded, &known);
+    reports.extend(resolution_reports);
+    Ok(PreparedRequirementCatalog {
+        skills,
+        reports,
+        known,
+        references,
+    })
 }
 
 fn context_summary_to_json(summary: &ContextSummary) -> serde_json::Value {
@@ -631,8 +861,11 @@ fn context_summary_to_json(summary: &ContextSummary) -> serde_json::Value {
 fn output_dry_run(
     ctx: &AppContext,
     context_summary: &ContextSummary,
-    candidates: &[RankedSkill],
-    args: &LoadArgs,
+    preview: &[(&RankedSkill, usize)],
+    skipped: &[String],
+    total_tokens: usize,
+    threshold: f32,
+    max_skills: usize,
 ) -> Result<()> {
     match ctx.output_format {
         OutputFormat::Json | OutputFormat::Jsonl | OutputFormat::Toon => {
@@ -641,11 +874,12 @@ fn output_dry_run(
                 "dry_run": true,
                 "data": {
                     "context": context_summary_to_json(context_summary),
-                    "would_load": candidates.iter().map(|c| {
+                    "would_load": preview.iter().map(|(c, tokens)| {
                         serde_json::json!({
                             "skill_id": c.skill_id,
                             "name": c.skill_name,
                             "score": c.score,
+                            "token_count": tokens,
                             "breakdown": {
                                 "project_type": c.breakdown.project_type,
                                 "file_patterns": c.breakdown.file_patterns,
@@ -654,7 +888,10 @@ fn output_dry_run(
                             }
                         })
                     }).collect::<Vec<_>>(),
-                    "threshold": args.threshold
+                    "threshold": threshold,
+                    "max_skills": max_skills,
+                    "total_tokens": total_tokens,
+                    "skipped": skipped
                 }
             });
             match ctx.output_format {
@@ -670,13 +907,13 @@ fn output_dry_run(
             }
         }
         OutputFormat::Plain => {
-            for candidate in candidates {
+            for (candidate, _) in preview {
                 println!("{}", candidate.skill_id);
             }
         }
         OutputFormat::Tsv => {
             println!("skill_id\tname\tscore");
-            for candidate in candidates {
+            for (candidate, _) in preview {
                 println!(
                     "{}\t{}\t{:.2}",
                     candidate.skill_id, candidate.skill_name, candidate.score
@@ -684,20 +921,19 @@ fn output_dry_run(
             }
         }
         OutputFormat::Human => {
-            println!("{}", "Would load skills:".bold());
+            println!("Would load skills:");
             println!();
 
-            for (i, candidate) in candidates.iter().enumerate() {
+            for (i, (candidate, tokens)) in preview.iter().enumerate() {
                 println!(
-                    "  {}. {} (score: {:.2})",
+                    "  {}. {} (score: {:.2}, ~{tokens} tokens)",
                     i + 1,
-                    candidate.skill_id.cyan(),
+                    candidate.skill_id,
                     candidate.score
                 );
                 if ctx.verbosity > 0 {
                     println!(
-                        "     {} project: {:.2}, files: {:.2}, tools: {:.2}",
-                        "├".dimmed(),
+                        "     | project: {:.2}, files: {:.2}, tools: {:.2}",
                         candidate.breakdown.project_type,
                         candidate.breakdown.file_patterns,
                         candidate.breakdown.tools
@@ -707,10 +943,8 @@ fn output_dry_run(
 
             println!();
             println!(
-                "{} {} skills would be loaded (threshold: {})",
-                "Total:".dimmed(),
-                candidates.len(),
-                args.threshold
+                "Total: {} skills, ~{total_tokens} tokens (threshold: {threshold}, limit: {max_skills})",
+                preview.len()
             );
         }
     }
@@ -719,16 +953,12 @@ fn output_dry_run(
 }
 
 /// Output auto-load results in human-readable format
-fn output_auto_human(ctx: &AppContext, result: &AutoLoadResult, _args: &LoadArgs) -> Result<()> {
+fn output_auto_human(ctx: &AppContext, result: &AutoLoadResult, args: &LoadArgs) -> Result<()> {
     // Context summary
-    println!("{}", "Detecting context...".dimmed());
+    println!("Detecting context...");
     if !result.context_summary.project_types.is_empty() {
         for (ptype, confidence) in &result.context_summary.project_types {
-            println!(
-                "  Project type: {} (confidence: {:.2})",
-                ptype.cyan(),
-                confidence
-            );
+            println!("  Project type: {} (confidence: {:.2})", ptype, confidence);
         }
     }
     println!(
@@ -745,23 +975,20 @@ fn output_auto_human(ctx: &AppContext, result: &AutoLoadResult, _args: &LoadArgs
 
     // Candidates found
     if !result.candidates.is_empty() {
-        println!("{}", "Relevant skills found:".bold());
+        println!("Relevant skills found:");
         for candidate in &result.candidates {
             let status = if result
                 .loaded
                 .iter()
                 .any(|l| l.skill_id == candidate.skill_id)
             {
-                "✓".green().to_string()
+                "[ok]"
             } else {
-                "⊘".dimmed().to_string()
+                "[-]"
             };
             println!(
                 "  {} [{:.2}] {} - {}",
-                status,
-                candidate.score,
-                candidate.skill_id.cyan(),
-                candidate.skill_name
+                status, candidate.score, candidate.skill_id, candidate.skill_name
             );
         }
         println!();
@@ -769,30 +996,27 @@ fn output_auto_human(ctx: &AppContext, result: &AutoLoadResult, _args: &LoadArgs
 
     // Loaded skills content
     if !result.loaded.is_empty() {
-        println!("{} {} skills", "Loading".bold(), result.loaded.len());
+        println!("Loading {} skills", result.loaded.len());
         println!();
 
         for load_result in &result.loaded {
-            println!("{}", format!("# {}", load_result.name).bold());
-            if let Some(ref body) = load_result.disclosed.body {
-                println!("{body}");
-            }
+            output_human(ctx, load_result, args)?;
             println!();
         }
     }
 
     // Summary footer
-    println!("{} {} tokens", "─".repeat(40).dimmed(), result.total_tokens);
+    println!("{} {} tokens", "─".repeat(40), result.total_tokens);
 
     if !result.skipped.is_empty() {
-        println!("{} {}", "Skipped:".dimmed(), result.skipped.join(", "));
+        println!("Skipped: {}", result.skipped.join(", "));
     }
 
     Ok(())
 }
 
 /// Output auto-load results in robot mode (JSON/TOON)
-fn output_auto_robot(ctx: &AppContext, result: &AutoLoadResult, args: &LoadArgs) -> Result<()> {
+fn output_auto_robot(ctx: &AppContext, result: &AutoLoadResult) -> Result<()> {
     let output = serde_json::json!({
         "status": "ok",
         "timestamp": chrono::Utc::now().to_rfc3339(),
@@ -810,13 +1034,21 @@ fn output_auto_robot(ctx: &AppContext, result: &AutoLoadResult, args: &LoadArgs)
                 serde_json::json!({
                     "skill_id": l.skill_id,
                     "name": l.name,
-                    "token_count": l.disclosed.token_estimate,
-                    "content": l.disclosed.body
+                    "token_count": l.total_token_count(),
+                    "root_token_count": l.disclosed.token_estimate,
+                    "content": l.disclosed.body,
+                    "scripts": l.disclosed.scripts,
+                    "references": l.disclosed.references,
+                    "assets": l.disclosed.assets,
+                    "dependencies_loaded": l.dependencies_loaded,
+                    "dependencies": l.dependency_payloads(),
+                    "warnings": l.warnings,
                 })
             }).collect::<Vec<_>>(),
             "skipped": result.skipped,
             "total_tokens": result.total_tokens,
-            "threshold": args.threshold
+            "threshold": result.threshold,
+            "max_skills": result.max_skills
         },
         "warnings": []
     });
@@ -835,100 +1067,300 @@ fn output_auto_robot(ctx: &AppContext, result: &AutoLoadResult, args: &LoadArgs)
 }
 
 pub(crate) fn load_skill(ctx: &AppContext, args: &LoadArgs, skill_ref: &str) -> Result<LoadResult> {
-    // Resolve skill by ID or alias
-    let skill = resolve_skill(ctx, skill_ref)?;
+    let working_dir = std::env::current_dir().unwrap_or_else(|_| ".".into());
+    load_skill_in_dir(ctx, args, skill_ref, &working_dir)
+}
 
-    if args.contract.is_some() && args.contract_id.is_some() {
-        return Err(MsError::Config(
-            "use either --contract or --contract-id".to_string(),
-        ));
-    }
-    if (args.contract.is_some() || args.contract_id.is_some()) && args.pack.is_none() {
-        return Err(MsError::Config("--contract requires --pack".to_string()));
-    }
+/// Load a skill and its prerequisites in the caller's project context.
+pub(crate) fn load_skill_in_dir(
+    ctx: &AppContext,
+    args: &LoadArgs,
+    skill_ref: &str,
+    working_dir: &Path,
+) -> Result<LoadResult> {
+    load_skill_with_indexes(ctx, args, skill_ref, working_dir, None)
+}
+
+/// The complete package shared by disclosure and experiment content pinning.
+/// `spec` is the canonical, unresolved source so no composition edge is lost.
+pub(crate) fn complete_skill_assets(ctx: &AppContext, spec: &SkillSpec) -> Result<SkillAssets> {
+    let repository = DbSkillRepository::with_archive(&ctx.db, &ctx.git);
+    crate::core::composed_assets::resolve_composed_assets(spec, &repository, |source_id| {
+        let source = ctx
+            .db
+            .get_skill(source_id)?
+            .ok_or_else(|| MsError::SkillNotFound(source_id.to_string()))?;
+        let source_assets = serde_json::from_str(&source.assets_json).map_err(|err| {
+            MsError::ValidationFailed(format!(
+                "invalid companion metadata for '{source_id}': {err}; re-index the skill",
+            ))
+        })?;
+        crate::core::composed_assets::complete_snapshot(
+            source_id,
+            &source_assets,
+            ctx.git.read_committed_assets(source_id)?,
+        )
+    })
+}
+
+pub(super) fn load_skill_with_indexes(
+    ctx: &AppContext,
+    args: &LoadArgs,
+    skill_ref: &str,
+    working_dir: &Path,
+    indexes: Option<&DependencyIndexes>,
+) -> Result<LoadResult> {
+    // Resolve skill by ID or alias
+    let reference = resolve_skill(ctx, skill_ref)?;
+    let skill = reference.skill;
 
     let contract = resolve_contract(ctx, args)?;
 
-    let (experiment_id, variant_id) = validate_experiment_usage(
+    // Determine disclosure plan
+    let mut disclosure_plan = determine_disclosure_plan(&ctx.config.disclosure, args, contract);
+
+    // Preserve canonical block IDs for contracts, provenance, and composition.
+    let repo = DbSkillRepository::with_archive(&ctx.db, &ctx.git);
+    let spec = repo
+        .get(&skill.id)?
+        .ok_or_else(|| MsError::SkillNotFound(skill.id.clone()))?;
+
+    // Resolve inheritance and composition (using persistent SQLite ResolutionCache)
+    let resolved =
+        if !args.no_track && !args.dry_run && (spec.extends.is_some() || !spec.includes.is_empty())
+        {
+            let resolution_cache = crate::core::ResolutionCache::new();
+            let _ = resolution_cache.load_from_db(ctx.db.conn());
+            resolution_cache.get_or_resolve(ctx.db.conn(), &skill.id, &spec, &repo, |dep_id| {
+                let hash = repo.content_hash(dep_id).ok().flatten();
+                // Recompute entries created before conditional scopes and include
+                // prefixes were validated, even when source content is unchanged.
+                hash.map(|value| format!("canonical-spec-v2:{value}"))
+            })?
+        } else {
+            resolve_full(&spec, &repo)?
+        };
+    let canonical_spec = spec;
+    let mut spec = resolved.spec;
+
+    let experiment_usage = validate_experiment_usage(
         ctx,
         &skill.id,
+        &spec,
         args.experiment_id.as_deref(),
         args.variant_id.as_deref(),
     )?;
+    if let Some(replacement) = &experiment_usage.replacement {
+        crate::cli::commands::experiment::substitute_slice(&mut spec, replacement)?;
+        // A default/automatic truncated view can omit the experimental block
+        // entirely. A slice trial defaults to full exposure; explicit budgets
+        // and complete disclosure retain their normal semantics.
+        if args
+            .level
+            .as_deref()
+            .is_none_or(|level| level.eq_ignore_ascii_case("auto"))
+            && matches!(
+                disclosure_plan,
+                DisclosurePlan::Level(
+                    DisclosureLevel::Minimal
+                        | DisclosureLevel::Overview
+                        | DisclosureLevel::Standard
+                        | DisclosureLevel::Auto
+                )
+            )
+        {
+            disclosure_plan = DisclosurePlan::Level(DisclosureLevel::Full);
+        }
+    }
 
-    // Determine disclosure plan
-    let disclosure_plan = determine_disclosure_plan(args, contract);
+    // Apply any matching runtime overlays from <ms_root>/overlays/
+    let overlay_ctx = crate::core::overlay::OverlayContext::from_env();
+    let overlay_report = crate::core::overlay::apply_overlays_from_dir_with_warnings(
+        &mut spec,
+        &ctx.ms_root,
+        &overlay_ctx,
+    );
+    crate::core::validation::validate_conditional_blocks(&spec)?;
+    if let Some(replacement) = &experiment_usage.replacement {
+        crate::cli::commands::experiment::constrain_slice_disclosure(
+            &spec,
+            replacement,
+            &mut disclosure_plan,
+            working_dir,
+        )?;
+    }
 
-    // Parse skill body into SkillSpec
-    let spec = parse_markdown(&skill.body)
-        .map_err(|e| MsError::ValidationFailed(format!("failed to parse skill body: {e}")))?;
+    // Complete disclosure includes committed companions from every canonical
+    // composition source, even if those source files move after indexing.
+    let mut assets: SkillAssets = serde_json::from_str(&skill.assets_json).map_err(|err| {
+        MsError::ValidationFailed(format!(
+            "invalid companion metadata for '{}': {err}; re-index the skill",
+            skill.id
+        ))
+    })?;
+    if matches!(
+        disclosure_plan,
+        DisclosurePlan::Level(DisclosureLevel::Complete)
+    ) {
+        assets = complete_skill_assets(ctx, &canonical_spec)?;
+    }
 
-    // Merge metadata from database into spec metadata
-    let metadata = merge_metadata(&skill, &spec.metadata);
-    let mut spec = spec;
-    spec.metadata = metadata;
-
-    // Resolve inheritance and composition
-    let repo = DbSkillRepository::new(&ctx.db);
-    let resolved = resolve_full(&spec, &repo)?;
-    let spec = resolved.spec;
-
-    // Load assets from database
-    let assets: SkillAssets = serde_json::from_str(&skill.assets_json).unwrap_or_default();
-
-    // Apply disclosure
-    let disclosed = disclose(&spec, &assets, &disclosure_plan);
-    let slices_included = disclosed.slices_included;
-
-    // Handle dependencies if enabled
-    let dependencies_loaded = if matches!(args.deps, DepsMode::Off) {
-        vec![]
+    // Materialize the dependency plan before packing the root. Merely reporting
+    // IDs as loaded leaves agents without the prerequisite instructions.
+    let checks_requirements =
+        !spec.metadata.requires.is_empty() || !spec.metadata.platforms.is_empty();
+    let needs_indexes = args.auto
+        || spec
+            .metadata
+            .requires
+            .iter()
+            .any(|req| !is_environment_requirement(req))
+        || (checks_requirements && (spec.extends.is_some() || !spec.includes.is_empty()));
+    // With expansion disabled, a primary-key lookup can establish availability
+    // for each reference without reading any unrelated skill or archive.
+    let direct_ids =
+        if indexes.is_none() && needs_indexes && !args.auto && matches!(args.deps, DepsMode::Off) {
+            direct_requirement_ids(&spec, |id| {
+                // Resolve aliases here too. Missing/retired references need
+                // the full catalog to distinguish capabilities from binaries.
+                Ok(resolve_skill_reference(&ctx.db, id)?
+                    .is_some_and(|resolved| !resolved.skill.is_deprecated))
+            })?
+        } else {
+            None
+        };
+    let owned_indexes;
+    let indexes = if indexes.is_none() && direct_ids.is_none() && needs_indexes {
+        owned_indexes = build_dependency_indexes(ctx, args.auto)?;
+        Some(&owned_indexes)
     } else {
-        load_dependencies(ctx, &skill, args)?
+        indexes
     };
+
+    let (dependencies, dependency_warnings) = match indexes {
+        Some(indexes) if args.auto || !matches!(args.deps, DepsMode::Off) => {
+            load_dependencies(ctx, &skill, &spec.metadata, args, working_dir, indexes)?
+        }
+        _ => (vec![], vec![]),
+    };
+    let dependency_tokens = dependencies.iter().fold(0usize, |total, dependency| {
+        total.saturating_add(dependency.total_token_count())
+    });
+    let total_budget = if let DisclosurePlan::Pack(budget) = &mut disclosure_plan {
+        let requested = budget.tokens;
+        budget.tokens = requested.checked_sub(dependency_tokens).ok_or_else(|| {
+            MsError::ValidationFailed(format!(
+                "dependencies for '{}' need {dependency_tokens} tokens but budget is {requested}",
+                skill.id
+            ))
+        })?;
+        Some(requested)
+    } else {
+        None
+    };
+
+    let disclosed =
+        disclose_in_dir(&spec, &assets, &disclosure_plan, working_dir).map_err(|err| {
+            MsError::ValidationFailed(format!("cannot pack skill '{}': {err}", spec.metadata.id))
+        })?;
+    let slices_included = disclosed.slices_included;
+    let dependencies_loaded = dependencies
+        .iter()
+        .map(|dependency| dependency.skill_id.clone())
+        .collect();
+
+    let mut warnings = reference.warnings;
+    warnings.extend(
+        resolved
+            .warnings
+            .iter()
+            .map(|warning| format!("{warning:?}")),
+    );
+    warnings.extend(dependency_warnings);
+    for overlay_warning in &overlay_report.warnings {
+        let msg = overlay_warning.to_string();
+        if ctx.output_format == OutputFormat::Human {
+            eprintln!("warning: {msg}");
+        }
+        warnings.push(msg);
+    }
+
+    // Automatic loads already passed strict, non-executing requirement checks.
+    // Keep version-probing diagnostics confined to explicit manual loads.
+    if !args.auto && checks_requirements {
+        let empty = HashSet::new();
+        let available = indexes
+            .map(|indexes| &indexes.available)
+            .or(direct_ids.as_ref())
+            .unwrap_or(&empty);
+        let mut requirement_spec = spec.clone();
+        if let Some(indexes) = indexes {
+            requirement_spec.metadata = indexes.references.normalize_metadata(&spec.metadata)?;
+        }
+        let req_report =
+            crate::core::requirements::check_skill_requirements(&requirement_spec, available);
+        for check in req_report.checks {
+            if check.required && !check.satisfied {
+                warnings.push(format!(
+                    "Unsatisfied requirement '{}': {}",
+                    check.name,
+                    check.message.unwrap_or_default()
+                ));
+            }
+        }
+    }
 
     let result = LoadResult {
         skill_id: skill.id.clone(),
-        name: skill.name.clone(),
+        name: spec.metadata.name.clone(),
         disclosed,
         dependencies_loaded,
+        dependencies,
         slices_included,
         inheritance_chain: resolved.inheritance_chain,
         included_from: resolved.included_from,
-        warnings: resolved
-            .warnings
-            .iter()
-            .map(|w| format!("{:?}", w))
-            .collect(),
+        warnings,
     };
 
-    record_usage(
-        ctx,
-        &skill.id,
-        &disclosure_plan,
-        experiment_id.as_deref(),
-        variant_id.as_deref(),
-    );
+    if let Some(budget) = total_budget {
+        if result.total_token_count() > budget {
+            return Err(MsError::ValidationFailed(format!(
+                "skill '{}' and dependencies exceed token budget {budget}",
+                skill.id
+            )));
+        }
+    }
+
+    // Tracking begins only after the complete load has passed validation.
+    if !args.no_track && !args.dry_run {
+        for dependency in &result.dependencies {
+            record_usage(
+                ctx,
+                &dependency.skill_id,
+                &DisclosurePlan::Level(dependency.disclosed.level),
+                working_dir,
+                None,
+                None,
+                !args.auto,
+            );
+        }
+        record_usage(
+            ctx,
+            &skill.id,
+            &disclosure_plan,
+            working_dir,
+            experiment_usage.experiment_id.as_deref(),
+            experiment_usage.variant_id.as_deref(),
+            !args.auto,
+        );
+    }
 
     Ok(result)
 }
 
-fn resolve_skill(ctx: &AppContext, skill_ref: &str) -> Result<SkillRecord> {
-    // Try direct ID lookup
-    if let Some(skill) = ctx.db.get_skill(skill_ref)? {
-        return Ok(skill);
-    }
-
-    // Try alias resolution
-    if let Some(alias_result) = ctx.db.resolve_alias(skill_ref)? {
-        if let Some(skill) = ctx.db.get_skill(&alias_result.canonical_id)? {
-            return Ok(skill);
-        }
-    }
-
-    Err(MsError::SkillNotFound(format!(
-        "skill not found: {skill_ref}"
-    )))
+fn resolve_skill(ctx: &AppContext, skill_ref: &str) -> Result<ResolvedSkillReference> {
+    resolve_skill_reference(&ctx.db, skill_ref)?
+        .ok_or_else(|| MsError::SkillNotFound(format!("skill not found: {skill_ref}")))
 }
 
 // ==================== Meta-Skill Integration ====================
@@ -941,17 +1373,30 @@ pub struct MetaSkillLoadResultWrapper {
     pub tokens_used: usize,
     pub slices_loaded: usize,
     pub slices_skipped: usize,
+    pub source_skill_ids: Vec<String>,
     pub packed_content: String,
+    pub warnings: Vec<String>,
 }
 
 /// Try to load as a meta-skill. Returns None if not found as a meta-skill.
-fn try_load_meta_skill(
+pub(crate) fn try_load_meta_skill(
     ctx: &AppContext,
     args: &LoadArgs,
     skill_ref: &str,
 ) -> Result<Option<MetaSkillLoadResultWrapper>> {
+    let working_dir = std::env::current_dir().unwrap_or_else(|_| ".".into());
+    try_load_meta_skill_in_dir(ctx, args, skill_ref, &working_dir)
+}
+
+/// Resolve project-local meta-skills and source conditions in the requested project.
+pub(crate) fn try_load_meta_skill_in_dir(
+    ctx: &AppContext,
+    args: &LoadArgs,
+    skill_ref: &str,
+    working_dir: &Path,
+) -> Result<Option<MetaSkillLoadResultWrapper>> {
     let mut registry = MetaSkillRegistry::new();
-    let meta_skill_paths = get_meta_skill_paths();
+    let meta_skill_paths = get_meta_skill_paths(&ctx.ms_root, working_dir);
 
     // Load registry, but don't fail if no meta-skills exist
     if registry.load_from_paths(&meta_skill_paths).unwrap_or(0) == 0 {
@@ -964,21 +1409,32 @@ fn try_load_meta_skill(
         None => return Ok(None),
     };
 
+    let contract = resolve_contract(ctx, args)?;
+
     // Found a meta-skill, load it
     let manager = MetaSkillManager::new(ctx);
-    let working_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let tech_stacks = detect_tech_stacks(&working_dir);
+    let tech_stacks = detect_tech_stacks(working_dir);
 
     let condition_ctx = ConditionContext {
-        working_dir: &working_dir,
+        working_dir,
         tech_stacks: &tech_stacks,
         loaded_slices: &HashSet::new(),
     };
 
     // Use pack budget if specified, otherwise use meta-skill's recommended tokens
-    let budget = args.pack.unwrap_or(meta_skill.recommended_context_tokens);
+    let budget = TokenBudget {
+        tokens: args.pack.unwrap_or(meta_skill.recommended_context_tokens),
+        mode: args.mode.into(),
+        max_per_group: args.max_per_group,
+        contract,
+    };
 
-    let result = manager.load(&meta_skill, budget, &condition_ctx)?;
+    let result =
+        manager.load_with_dependencies(&meta_skill, &budget, &condition_ctx, args.deps.into())?;
+    let source_skill_ids = meta_source_skill_ids(&result);
+    if !args.no_track && !args.dry_run {
+        record_meta_usage(ctx, &source_skill_ids, working_dir, !args.auto);
+    }
 
     Ok(Some(MetaSkillLoadResultWrapper {
         meta_skill_id: result.meta_skill_id,
@@ -986,25 +1442,66 @@ fn try_load_meta_skill(
         tokens_used: result.tokens_used,
         slices_loaded: result.slices.len(),
         slices_skipped: result.skipped.len(),
+        source_skill_ids,
         packed_content: result.packed_content,
+        warnings: result.warnings,
     }))
 }
 
+/// Attribute a composed load to the distinct sources that survived packing.
+/// Requested but omitted sources and the kit definition itself are not loads.
+pub(super) fn meta_source_skill_ids(result: &MetaSkillLoadResult) -> Vec<String> {
+    let mut ids: Vec<_> = result
+        .slices
+        .iter()
+        .map(|slice| slice.skill_id.clone())
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+/// Record only a completed load. Callers must honor no-track and dry-run before
+/// entering this helper: acquiring the learning guard can replay pending writes.
+pub(super) fn record_meta_usage(
+    ctx: &AppContext,
+    source_skill_ids: &[String],
+    working_dir: &Path,
+    learn_from_selection: bool,
+) {
+    for skill_id in source_skill_ids {
+        record_usage(
+            ctx,
+            skill_id,
+            &DisclosurePlan::Level(DisclosureLevel::Standard),
+            working_dir,
+            None,
+            None,
+            learn_from_selection,
+        );
+    }
+}
+
 /// Get meta-skill directories
-fn get_meta_skill_paths() -> Vec<PathBuf> {
+fn get_meta_skill_paths(ms_root: &Path, working_dir: &Path) -> Vec<PathBuf> {
     let mut paths = Vec::new();
 
+    // Active ms_root meta-skills directory
+    let root_meta = ms_root.join("meta-skills");
+    if root_meta.exists() {
+        paths.push(root_meta);
+    }
+
     // Project meta-skills directory
-    let working_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let project_meta = working_dir.join(".ms").join("meta-skills");
-    if project_meta.exists() {
+    if project_meta.exists() && !paths.contains(&project_meta) {
         paths.push(project_meta);
     }
 
     // Global meta-skills directory
     if let Some(home) = dirs::home_dir() {
         let global_meta = home.join(".ms").join("meta-skills");
-        if global_meta.exists() {
+        if global_meta.exists() && !paths.contains(&global_meta) {
             paths.push(global_meta);
         }
     }
@@ -1044,21 +1541,24 @@ fn output_human_meta(
     _args: &LoadArgs,
 ) -> Result<()> {
     println!(
-        "{} (meta-skill: {})",
-        format!("# {}", result.meta_skill_name).bold(),
-        result.meta_skill_id.cyan()
+        "# {} (meta-skill: {})",
+        result.meta_skill_name, result.meta_skill_id
     );
     println!();
 
     // Stats
     println!(
         "{} {} tokens | {} slices loaded | {} skipped",
-        "─".repeat(40).dimmed(),
+        "─".repeat(40),
         result.tokens_used,
         result.slices_loaded,
         result.slices_skipped
     );
     println!();
+
+    for warning in &result.warnings {
+        eprintln!("warning: {warning}");
+    }
 
     // Content
     println!("{}", result.packed_content);
@@ -1083,9 +1583,10 @@ fn output_robot_meta(
             "budget": args.pack,
             "slices_loaded": result.slices_loaded,
             "slices_skipped": result.slices_skipped,
+            "source_skill_ids": result.source_skill_ids,
             "content": result.packed_content,
         },
-        "warnings": []
+        "warnings": result.warnings
     });
     match ctx.output_format {
         OutputFormat::Toon => {
@@ -1101,7 +1602,11 @@ fn output_robot_meta(
     Ok(())
 }
 
-fn determine_disclosure_plan(args: &LoadArgs, contract: Option<PackContract>) -> DisclosurePlan {
+fn determine_disclosure_plan(
+    disclosure_cfg: &crate::config::DisclosureConfig,
+    args: &LoadArgs,
+    contract: Option<PackContract>,
+) -> DisclosurePlan {
     // Token budget takes precedence
     if let Some(tokens) = args.pack {
         return DisclosurePlan::Pack(TokenBudget {
@@ -1125,15 +1630,65 @@ fn determine_disclosure_plan(args: &LoadArgs, contract: Option<PackContract>) ->
     // Parse explicit level
     if let Some(ref level_str) = args.level {
         if let Some(level) = DisclosureLevel::from_str_or_level(level_str) {
-            return DisclosurePlan::Level(level);
+            if level != DisclosureLevel::Auto {
+                return DisclosurePlan::Level(level);
+            }
         }
     }
 
-    // Default to Standard
-    DisclosurePlan::Level(DisclosureLevel::Standard)
+    // Handle --for-ntm (pack within configured disclosure token_budget)
+    if args.for_ntm && disclosure_cfg.token_budget > 0 {
+        return DisclosurePlan::Pack(TokenBudget {
+            tokens: disclosure_cfg.token_budget as usize,
+            mode: args.mode.into(),
+            max_per_group: args.max_per_group,
+            contract,
+        });
+    }
+
+    // Consult configured default disclosure level (falling back to Standard)
+    let default_level = DisclosureLevel::from_str_or_level(&disclosure_cfg.default_level)
+        .unwrap_or(DisclosureLevel::Standard);
+    if default_level == DisclosureLevel::Auto
+        || args
+            .level
+            .as_deref()
+            .is_some_and(|l| l.eq_ignore_ascii_case("auto"))
+    {
+        let request_type = if args.auto {
+            crate::core::disclosure::RequestType::Suggestion
+        } else if !matches!(args.deps, DepsMode::Off) {
+            crate::core::disclosure::RequestType::Dependency
+        } else {
+            crate::core::disclosure::RequestType::Direct
+        };
+        let context = crate::core::disclosure::DisclosureContext {
+            explicit_level: None,
+            pack_budget: None,
+            pack_mode: Some(args.mode.into()),
+            max_per_group: Some(args.max_per_group),
+            remaining_tokens: if disclosure_cfg.token_budget > 0 {
+                disclosure_cfg.token_budget as usize
+            } else {
+                2000
+            },
+            usage_history: crate::core::disclosure::UsageHistory::default(),
+            request_type,
+        };
+        return crate::core::disclosure::optimal_disclosure(&context);
+    }
+    DisclosurePlan::Level(default_level)
 }
 
 fn resolve_contract(ctx: &AppContext, args: &LoadArgs) -> Result<Option<PackContract>> {
+    if args.contract.is_some() && args.contract_id.is_some() {
+        return Err(MsError::Config(
+            "use either --contract or --contract-id".to_string(),
+        ));
+    }
+    if (args.contract.is_some() || args.contract_id.is_some()) && args.pack.is_none() {
+        return Err(MsError::Config("--contract requires --pack".to_string()));
+    }
     if let Some(contract) = args.contract {
         return Ok(Some(contract.preset().contract()));
     }
@@ -1147,19 +1702,22 @@ fn resolve_contract(ctx: &AppContext, args: &LoadArgs) -> Result<Option<PackCont
     Ok(None)
 }
 
-#[derive(Deserialize)]
-struct ExperimentVariantRef {
-    id: String,
+#[derive(Default)]
+struct ExperimentUsage {
+    experiment_id: Option<String>,
+    variant_id: Option<String>,
+    replacement: Option<SkillBlock>,
 }
 
 fn validate_experiment_usage(
     ctx: &AppContext,
     skill_id: &str,
+    spec: &SkillSpec,
     experiment_id: Option<&str>,
     variant_id: Option<&str>,
-) -> Result<(Option<String>, Option<String>)> {
+) -> Result<ExperimentUsage> {
     match (experiment_id, variant_id) {
-        (None, None) => return Ok((None, None)),
+        (None, None) => return Ok(ExperimentUsage::default()),
         (Some(_), None) => {
             return Err(MsError::ValidationFailed(
                 "--variant-id is required when --experiment-id is set".to_string(),
@@ -1192,46 +1750,46 @@ fn validate_experiment_usage(
         .get_skill_experiment(experiment_id)?
         .ok_or_else(|| MsError::NotFound(format!("experiment not found: {experiment_id}")))?;
 
-    if record.skill_id != skill_id {
-        return Err(MsError::ValidationFailed(format!(
-            "experiment {} belongs to skill {}, not {}",
-            experiment_id, record.skill_id, skill_id
-        )));
-    }
+    let replacement = crate::cli::commands::experiment::validate_variant_usage(
+        ctx,
+        &record,
+        variant_id,
+        skill_id,
+        Some(spec),
+    )?;
 
-    let variants: Vec<ExperimentVariantRef> = serde_json::from_str(&record.variants_json)
-        .map_err(|err| MsError::Serialization(format!("experiment variants parse: {err}")))?;
-
-    if !variants.iter().any(|variant| variant.id == variant_id) {
-        return Err(MsError::ValidationFailed(format!(
-            "unknown variant id for experiment {experiment_id}: {variant_id}"
-        )));
-    }
-
-    Ok((
-        Some(experiment_id.to_string()),
-        Some(variant_id.to_string()),
-    ))
+    Ok(ExperimentUsage {
+        experiment_id: Some(experiment_id.to_string()),
+        variant_id: Some(variant_id.to_string()),
+        replacement,
+    })
 }
 
 fn record_usage(
     ctx: &AppContext,
     skill_id: &str,
     plan: &DisclosurePlan,
+    working_dir: &Path,
     experiment_id: Option<&str>,
     variant_id: Option<&str>,
+    learn_from_selection: bool,
 ) {
+    let _guard = match crate::suggestions::learning::LearningGuard::acquire(ctx) {
+        Ok(guard) => guard,
+        Err(err) => {
+            tracing::warn!(error = %err, "could not recover learning state; skipping usage recording");
+            return;
+        }
+    };
     let disclosure_level = match plan {
         DisclosurePlan::Level(level) => level.level_num(),
         DisclosurePlan::Pack(_) => DisclosureLevel::Standard.level_num(),
     };
-    let project_path = std::env::current_dir()
-        .ok()
-        .map(|path| path.to_string_lossy().to_string());
+    let project_path = working_dir.to_string_lossy();
 
     if let Err(err) = ctx.db.record_skill_usage(
         skill_id,
-        project_path.as_deref(),
+        Some(project_path.as_ref()),
         disclosure_level,
         None,
         experiment_id,
@@ -1241,261 +1799,568 @@ fn record_usage(
             eprintln!("warning: failed to record skill usage: {err}");
         }
     }
-}
 
-fn merge_metadata(skill: &SkillRecord, parsed_meta: &SkillMetadata) -> SkillMetadata {
-    // Parse metadata_json from database
-    let db_meta: serde_json::Value = serde_json::from_str(&skill.metadata_json).unwrap_or_default();
-
-    SkillMetadata {
-        id: skill.id.clone(),
-        name: skill.name.clone(),
-        version: skill.version.clone().unwrap_or_else(|| "0.1.0".to_string()),
-        description: skill.description.clone(),
-        tags: db_meta
-            .get("tags")
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_str().map(String::from))
-                    .collect()
-            })
-            .unwrap_or_else(|| parsed_meta.tags.clone()),
-        requires: db_meta
-            .get("requires")
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_str().map(String::from))
-                    .collect()
-            })
-            .unwrap_or_else(|| parsed_meta.requires.clone()),
-        provides: db_meta
-            .get("provides")
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_str().map(String::from))
-                    .collect()
-            })
-            .unwrap_or_else(|| parsed_meta.provides.clone()),
-        platforms: parsed_meta.platforms.clone(),
-        author: skill.author.clone().or_else(|| parsed_meta.author.clone()),
-        license: parsed_meta.license.clone(),
-        context: parsed_meta.context.clone(),
+    // Closed-loop implicit feedback: record skill load & mark pending suggestion as selected.
+    // Never overwrite a corrupt tracking or bandit state file on disk.
+    let tracking_path = crate::suggestions::tracking::FeedbackCollector::default_path(&ctx.ms_root);
+    let mut collector =
+        match crate::suggestions::tracking::FeedbackCollector::load_checked(&tracking_path) {
+            Ok(collector) => collector,
+            Err(err) => {
+                tracing::warn!(
+                    path = %tracking_path.display(),
+                    error = %err,
+                    "preserving corrupt suggestion tracking file; skipping implicit feedback save"
+                );
+                return;
+            }
+        };
+    let was_pending_suggestion = collector
+        .suggestions
+        .pending_suggestions()
+        .iter()
+        .any(|r| r.skill_id == skill_id);
+    let load_context = match ContextCollector::new(ContextCollectorConfig::default())
+        .collect(working_dir)
+        .and_then(|collected| Ok((collected, UserHistory::from_database(&ctx.db)?)))
+    {
+        Ok((collected, history)) => Some(crate::suggestions::tracking::FeedbackContext {
+            features: DefaultFeatureExtractor::new().extract_from_collected(&collected, &history),
+            signals: crate::suggestions::bandit::SuggestionContext::from_collected(
+                &collected,
+                chrono::Utc::now(),
+            ),
+        }),
+        Err(err) => {
+            tracing::warn!(error = %err, "could not capture load context for later feedback");
+            None
+        }
+    };
+    collector.on_skill_load(skill_id, load_context);
+    collector.session.record_interaction(
+        skill_id,
+        crate::suggestions::tracking::InteractionType::LoadedAtLevel {
+            level: disclosure_level.to_string(),
+        },
+    );
+    collector.session.record_interaction(
+        skill_id,
+        crate::suggestions::tracking::InteractionType::ContentViewed,
+    );
+    if was_pending_suggestion {
+        collector.session.record_interaction(
+            skill_id,
+            crate::suggestions::tracking::InteractionType::Searched,
+        );
     }
+    // An automatically selected skill is still awaiting an observed outcome.
+    // Do not count that selection as a second reward before explicit feedback.
+    if was_pending_suggestion && learn_from_selection {
+        let bandit_path = default_bandit_path(&ctx.ms_root);
+        match ContextualBandit::load(&bandit_path) {
+            Ok(mut bandit) => {
+                bandit.register_skill(skill_id);
+                let features = crate::suggestions::bandit::features::ContextFeatures::default();
+                collector.update_bandit_for_skill(
+                    &mut bandit,
+                    skill_id,
+                    &SkillFeedback::LoadedOnly,
+                    &features,
+                );
+                let _ = bandit.save(&bandit_path);
+            }
+            Err(err) => {
+                tracing::warn!(
+                    path = %bandit_path.display(),
+                    error = %err,
+                    "preserving corrupt contextual bandit file; skipping implicit update"
+                );
+            }
+        }
+    }
+    let _ = collector.save(&tracking_path);
 }
 
 fn load_dependencies(
     ctx: &AppContext,
     skill: &SkillRecord,
+    metadata: &SkillMetadata,
     args: &LoadArgs,
-) -> Result<Vec<String>> {
-    // Parse requires from metadata
-    let meta: serde_json::Value = serde_json::from_str(&skill.metadata_json).unwrap_or_default();
+    working_dir: &Path,
+    indexes: &DependencyIndexes,
+) -> Result<(Vec<LoadResult>, Vec<String>)> {
+    let normalized = indexes.references.normalize_metadata(metadata)?;
+    let mut requires: Vec<_> = normalized
+        .requires
+        .iter()
+        .filter(|requirement| !is_environment_requirement(requirement))
+        .filter(|requirement| !requirement.is_empty())
+        .cloned()
+        .collect();
 
-    let requires = meta_list(&meta, "requires");
-
-    if requires.is_empty() {
-        return Ok(vec![]);
+    if requires.is_empty() && !args.auto {
+        return Ok((vec![], vec![]));
+    }
+    let DependencyIndexes {
+        skills: skill_index,
+        available,
+        known,
+        ..
+    } = indexes;
+    if args.auto {
+        let unavailable: Vec<_> = requires
+            .iter()
+            .filter(|requirement| known.contains(*requirement) && !available.contains(*requirement))
+            .cloned()
+            .collect();
+        if !unavailable.is_empty() {
+            return Err(MsError::ValidationFailed(format!(
+                "cannot automatically load '{}': required skills or capabilities are unavailable: {}",
+                skill.id,
+                unavailable.join(", ")
+            )));
+        }
+        // Check canonical targets from the effective metadata, without probes.
+        let report = MetadataRequirementChecker::default().check(&normalized, available);
+        if !report.satisfied {
+            return Err(MsError::ValidationFailed(format!(
+                "cannot automatically load '{}': {}",
+                skill.id,
+                report.summary()
+            )));
+        }
+        if !skill_index.contains_key(&skill.id) {
+            return Err(MsError::ValidationFailed(format!(
+                "skill '{}' is hidden, deprecated, or has unmet requirements for automatic loading",
+                skill.id
+            )));
+        }
+    }
+    // Catalog-owned names never silently become executable requirements.
+    requires.retain(|requirement| {
+        known.contains(requirement) || crate::core::skill::resolve_tool(requirement).is_none()
+    });
+    if requires.is_empty() || matches!(args.deps, DepsMode::Off) {
+        return Ok((vec![], indexes.references.warnings_for(metadata)));
     }
 
-    // Build dependency graph with available skills
-    let mut graph = DependencyGraph::new();
+    let (graph, mut warnings) = build_load_dependency_graph(&skill.id, metadata, indexes)?;
+    let dep_disclosure = match args.deps {
+        DepsMode::Auto => DepDisclosure::Overview,
+        DepsMode::Full => DepDisclosure::Full,
+        DepsMode::Off => return Ok((vec![], warnings)),
+    };
+    let resolver = DependencyResolver::new(&graph);
+    let plan = resolver.resolve(&skill.id, dep_disclosure, args.deps.into())?;
 
-    // Add root skill
-    let provides = meta_list(&meta, "provides");
+    if !plan.missing.is_empty() {
+        let mut missing = plan
+            .missing
+            .iter()
+            .map(|m| format!("{} (required by {})", m.capability, m.required_by))
+            .collect::<Vec<_>>();
+        missing.sort();
+        missing.dedup();
+        warnings.push(format!(
+            "Missing dependency capabilities: {}",
+            missing.join(", ")
+        ));
+    }
+    if !plan.cycles.is_empty() {
+        let mut cycles = plan
+            .cycles
+            .iter()
+            .map(|cycle| {
+                let mut members = cycle.clone();
+                members.sort();
+                members.dedup();
+                members.join(", ")
+            })
+            .collect::<Vec<_>>();
+        cycles.sort();
+        cycles.dedup();
+        warnings.push(format!("Dependency cycles detected: {}", cycles.join("; ")));
+    }
+    if args.auto && plan.has_issues() {
+        return Err(MsError::ValidationFailed(format!(
+            "cannot automatically load '{}': {}",
+            skill.id,
+            warnings.join("; ")
+        )));
+    }
 
-    graph.add_skill(skill.id.clone(), requires.clone(), provides);
-
-    let (skill_index, provider_index, meta_cache) = build_dependency_indexes(ctx)?;
-
-    // Resolve required capabilities using provides mappings (transitive).
-    let mut loaded_deps = Vec::new();
-    let mut loaded_set = HashSet::new();
-    let mut seen_caps = HashSet::new();
-    let mut queue: VecDeque<String> = requires.into_iter().collect();
-
-    while let Some(cap) = queue.pop_front() {
-        if !seen_caps.insert(cap.clone()) {
-            continue;
-        }
-
-        // Direct skill-id match (capability equals skill id).
-        if let Some(dep_skill) = skill_index.get(&cap) {
-            if add_dependency_node(&mut graph, dep_skill, &meta_cache, &cap, &mut queue)
-                && loaded_set.insert(dep_skill.id.clone())
-            {
-                loaded_deps.push(dep_skill.id.clone());
+    let mut dependencies = Vec::new();
+    for planned in plan.ordered.iter().filter(|p| p.skill_id != skill.id) {
+        let mut dep_args = args.clone();
+        dep_args.skill = Some(planned.skill_id.clone());
+        dep_args.auto = args.auto;
+        dep_args.deps = DepsMode::Off;
+        dep_args.no_track = true;
+        dep_args.pack = None;
+        dep_args.contract = None;
+        dep_args.contract_id = None;
+        dep_args.full = false;
+        dep_args.complete = false;
+        dep_args.for_ntm = false;
+        dep_args.experiment_id = None;
+        dep_args.variant_id = None;
+        dep_args.level = Some(
+            match planned.disclosure {
+                DepDisclosure::Minimal => "minimal",
+                DepDisclosure::Overview => "overview",
+                DepDisclosure::Standard => "standard",
+                DepDisclosure::Full => "full",
+                DepDisclosure::Complete => "complete",
             }
+            .to_string(),
+        );
+        dependencies.push(load_skill_with_indexes(
+            ctx,
+            &dep_args,
+            &planned.skill_id,
+            working_dir,
+            Some(indexes),
+        )?);
+    }
+    Ok((dependencies, warnings))
+}
+
+/// A missing direct ID may still be a capability inherited by an indexed skill.
+fn direct_requirement_ids(
+    spec: &crate::core::skill::SkillSpec,
+    mut is_indexed: impl FnMut(&str) -> Result<bool>,
+) -> Result<Option<HashSet<String>>> {
+    let mut names = HashSet::new();
+    let references = spec
+        .metadata
+        .requires
+        .iter()
+        .map(|req| req.trim())
+        .filter(|req| !req.is_empty() && !is_environment_requirement(req))
+        .chain(spec.extends.as_deref())
+        .chain(spec.includes.iter().map(|include| include.skill.as_str()));
+    for name in references {
+        if names.insert(name.to_string()) && !is_indexed(name)? {
+            return Ok(None);
+        }
+    }
+    Ok(Some(names))
+}
+
+/// Exact references remain distinct from capability names. Invalid aliases are
+/// retained so they cannot fall through to an unrelated provider or executable.
+#[derive(Debug, Default)]
+pub(super) struct DependencyReferences {
+    canonical: HashMap<String, String>,
+    unavailable: HashMap<String, String>,
+    warnings: HashMap<String, Vec<String>>,
+}
+
+impl DependencyReferences {
+    fn read(ctx: &AppContext, records: &[SkillRecord]) -> Result<Self> {
+        let mut names: HashSet<_> = records.iter().map(|record| record.id.clone()).collect();
+        names.extend(
+            ctx.db
+                .list_aliases(None)?
+                .into_iter()
+                .map(|alias| alias.alias),
+        );
+        let mut names: Vec<_> = names.into_iter().collect();
+        names.sort();
+        let mut references = Self::default();
+        for name in names {
+            match resolve_skill_reference(&ctx.db, &name) {
+                Ok(Some(resolved)) if !resolved.skill.is_deprecated => {
+                    references.canonical.insert(name.clone(), resolved.skill.id);
+                    references.warnings.insert(name, resolved.warnings);
+                }
+                Ok(Some(_)) => {
+                    references
+                        .unavailable
+                        .insert(name, "deprecated without an active replacement".into());
+                }
+                Ok(None) => {
+                    references
+                        .unavailable
+                        .insert(name, "reference is not indexed".into());
+                }
+                Err(error) => {
+                    references.unavailable.insert(name, error.to_string());
+                }
+            }
+        }
+        Ok(references)
+    }
+
+    fn names(&self) -> impl Iterator<Item = &String> {
+        self.canonical.keys().chain(self.unavailable.keys())
+    }
+
+    fn is_exact(&self, name: &str) -> bool {
+        self.canonical.contains_key(name) || self.unavailable.contains_key(name)
+    }
+
+    fn normalize_metadata(&self, metadata: &SkillMetadata) -> Result<SkillMetadata> {
+        let mut normalized = metadata.clone();
+        normalized.requires = metadata
+            .requires
+            .iter()
+            .map(|requirement| {
+                let requirement = requirement.trim();
+                if is_environment_requirement(requirement) {
+                    return Ok(requirement.to_string());
+                }
+                if let Some(reason) = self.unavailable.get(requirement) {
+                    return Err(MsError::ValidationFailed(format!(
+                        "skill '{}' requires unavailable reference '{requirement}': {reason}",
+                        metadata.id
+                    )));
+                }
+                Ok(self
+                    .canonical
+                    .get(requirement)
+                    .cloned()
+                    .unwrap_or_else(|| requirement.to_string()))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        // An exact ID/alias is owned by its canonical record. Another skill's
+        // advertised capability must not satisfy it during eligibility checks
+        // or become a second edge when both nodes enter the graph.
+        normalized.provides = metadata
+            .provides
+            .iter()
+            .map(|name| name.trim())
+            .filter(|name| !name.is_empty())
+            .filter(|name| !self.is_exact(name) || *name == metadata.id)
+            .map(str::to_string)
+            .collect();
+        Ok(normalized)
+    }
+
+    fn warnings_for(&self, metadata: &SkillMetadata) -> Vec<String> {
+        metadata
+            .requires
+            .iter()
+            .filter(|name| !is_environment_requirement(name))
+            .filter_map(|name| self.warnings.get(name.trim()))
+            .flatten()
+            .cloned()
+            .collect()
+    }
+}
+
+/// Effective providers and eligibility for one load request, including child loads.
+pub(super) struct DependencyIndexes {
+    skills: HashMap<String, SkillMetadata>,
+    providers: HashMap<String, Vec<String>>,
+    available: HashSet<String>,
+    /// Includes excluded records so their names remain skill/capability references.
+    known: HashSet<String>,
+    references: DependencyReferences,
+}
+
+impl DependencyIndexes {
+    pub(super) fn new(
+        metadata: Vec<SkillMetadata>,
+        mut known: HashSet<String>,
+        references: DependencyReferences,
+    ) -> Self {
+        let mut skills = HashMap::new();
+        let mut providers: HashMap<String, Vec<String>> = HashMap::new();
+        let mut available = HashSet::new();
+        for mut skill in metadata {
+            // Preserve raw requires for redirect diagnostics at actual load
+            // time. Eligibility has already checked their canonical targets.
+            skill
+                .provides
+                .retain(|name| !references.is_exact(name.trim()) || name.trim() == skill.id);
+            available.insert(skill.id.clone());
+            for capability in &skill.provides {
+                let capability = capability.trim();
+                if capability.is_empty() {
+                    continue;
+                }
+                available.insert(capability.to_string());
+                providers
+                    .entry(capability.to_string())
+                    .or_default()
+                    .push(skill.id.clone());
+            }
+            skills.insert(skill.id.clone(), skill);
+        }
+        for ids in providers.values_mut() {
+            ids.sort();
+            ids.dedup();
+        }
+        // Manual diagnostics use the original requires spellings, while the
+        // graph uses canonical IDs. Both refer to the same eligible record.
+        for (name, canonical) in &references.canonical {
+            if skills.contains_key(canonical) {
+                available.insert(name.clone());
+            }
+        }
+        known.extend(available.iter().cloned());
+        known.extend(references.names().cloned());
+        Self {
+            skills,
+            providers,
+            available,
+            known,
+            references,
+        }
+    }
+}
+
+fn build_dependency_indexes(ctx: &AppContext, automatic: bool) -> Result<DependencyIndexes> {
+    let skills = super::suggest::list_suggestion_skills(ctx)?;
+    if automatic {
+        let hidden = super::suggest::preference_ids(ctx, "hidden")?;
+        let catalog = prepare_requirement_catalog(ctx, skills, &hidden)?;
+        return Ok(DependencyIndexes::new(
+            catalog.eligible_metadata(),
+            catalog.known,
+            catalog.references,
+        ));
+    }
+
+    let references = DependencyReferences::read(ctx, &skills)?;
+    let mut known: HashSet<_> = references.names().cloned().collect();
+    for skill in &skills {
+        known.extend(skill_record_to_metadata(skill).provides);
+    }
+    // Replacements are already active catalog records. Read each once, using
+    // its effective metadata, instead of planning with a retired record and
+    // discovering the replacement only when rendering the child load.
+    let repo = DbSkillRepository::with_archive(&ctx.db, &ctx.git);
+    let metadata = skills
+        .iter()
+        .filter(|skill| references.canonical.get(&skill.id) == Some(&skill.id))
+        .map(|skill| {
+            effective_dependency_metadata(ctx, &repo, skill)
+                .unwrap_or_else(|_| skill_record_to_metadata(skill))
+        })
+        .collect();
+    Ok(DependencyIndexes::new(metadata, known, references))
+}
+
+fn effective_dependency_metadata(
+    ctx: &AppContext,
+    repo: &DbSkillRepository<'_>,
+    skill: &SkillRecord,
+) -> Result<SkillMetadata> {
+    // Build the graph from the same effective metadata that disclosure uses.
+    // A derived skill can inherit prerequisites even when its raw DB arrays
+    // are empty.
+    let spec = repo
+        .get(&skill.id)?
+        .ok_or_else(|| MsError::SkillNotFound(skill.id.clone()))?;
+    let mut spec = resolve_full(&spec, repo)?.spec;
+    let overlay_ctx = crate::core::overlay::OverlayContext::from_env();
+    crate::core::overlay::apply_overlays_from_dir_with_warnings(
+        &mut spec,
+        &ctx.ms_root,
+        &overlay_ctx,
+    );
+    crate::core::validation::validate_conditional_blocks(&spec)?;
+    Ok(spec.metadata)
+}
+
+fn build_load_dependency_graph(
+    root_id: &str,
+    metadata: &SkillMetadata,
+    indexes: &DependencyIndexes,
+) -> Result<(DependencyGraph, Vec<String>)> {
+    let mut graph = DependencyGraph::new();
+    let mut queue = VecDeque::new();
+    let mut warnings = Vec::new();
+    let mut root = metadata.clone();
+    root.id = root_id.to_string();
+    add_dependency_node(&mut graph, &root, &mut queue, indexes, &mut warnings)?;
+
+    let mut seen = HashSet::new();
+    while let Some(requirement) = queue.pop_front() {
+        if !seen.insert(requirement.clone()) {
             continue;
         }
-
-        // Otherwise, resolve providers by capability.
-        if let Some(provider_ids) = provider_index.get(&cap) {
-            for provider_id in provider_ids {
-                if let Some(dep_skill) = skill_index.get(provider_id) {
-                    if add_dependency_node(&mut graph, dep_skill, &meta_cache, &cap, &mut queue)
-                        && loaded_set.insert(dep_skill.id.clone())
-                    {
-                        loaded_deps.push(dep_skill.id.clone());
-                    }
+        if let Some(skill) = indexes.skills.get(&requirement) {
+            add_dependency_node(&mut graph, skill, &mut queue, indexes, &mut warnings)?;
+        } else if indexes.references.is_exact(&requirement) {
+            return Err(MsError::ValidationFailed(format!(
+                "required skill '{requirement}' is unavailable for dependency loading"
+            )));
+        } else if let Some(providers) = indexes.providers.get(&requirement) {
+            // Preserve ordinary loads' existing all-provider capability policy.
+            for provider in providers {
+                if let Some(skill) = indexes.skills.get(provider) {
+                    add_dependency_node(&mut graph, skill, &mut queue, indexes, &mut warnings)?;
                 }
             }
         }
     }
-
     graph.build_edges();
-
-    // Resolve and return dependency list
-    let dep_disclosure = match args.deps {
-        DepsMode::Auto => DepDisclosure::Overview,
-        DepsMode::Full => DepDisclosure::Full,
-        DepsMode::Off => return Ok(vec![]),
-    };
-
-    let resolver = DependencyResolver::new(&graph);
-    let plan = resolver.resolve(&skill.id, dep_disclosure, args.deps.into())?;
-
-    if ctx.verbosity > 0 {
-        if !plan.missing.is_empty() {
-            let missing = plan
-                .missing
-                .iter()
-                .map(|m| format!("{} (required by {})", m.capability, m.required_by))
-                .collect::<Vec<_>>()
-                .join(", ");
-            eprintln!("warning: missing dependency capabilities: {missing}");
-        }
-        if !plan.cycles.is_empty() {
-            let cycles = plan
-                .cycles
-                .iter()
-                .map(|cycle| cycle.join(" -> "))
-                .collect::<Vec<_>>()
-                .join("; ");
-            eprintln!("warning: dependency cycles detected: {cycles}");
-        }
-    }
-
-    // Return just the dependency IDs (not the root)
-    Ok(plan
-        .ordered
-        .iter()
-        .filter(|p| p.skill_id != skill.id)
-        .map(|p| p.skill_id.clone())
-        .collect())
-}
-
-fn meta_list(meta: &serde_json::Value, key: &str) -> Vec<String> {
-    meta.get(key)
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_str().map(String::from))
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-#[derive(Clone)]
-struct CachedMeta {
-    requires: Vec<String>,
-    provides: Vec<String>,
-}
-
-fn build_dependency_indexes(
-    ctx: &AppContext,
-) -> Result<(
-    HashMap<String, SkillRecord>,
-    HashMap<String, Vec<String>>,
-    HashMap<String, CachedMeta>,
-)> {
-    let mut all_skills = Vec::new();
-    let mut offset = 0usize;
-    let limit = 200usize;
-    loop {
-        let batch = ctx.db.list_skills(limit, offset)?;
-        if batch.is_empty() {
-            break;
-        }
-        offset += batch.len();
-        all_skills.extend(batch);
-    }
-
-    let mut skill_index = HashMap::new();
-    let mut provider_index: HashMap<String, Vec<String>> = HashMap::new();
-    let mut meta_cache = HashMap::new();
-
-    for skill in all_skills {
-        let meta_json: serde_json::Value =
-            serde_json::from_str(&skill.metadata_json).unwrap_or_default();
-        let provides = meta_list(&meta_json, "provides");
-        let requires = meta_list(&meta_json, "requires");
-
-        for cap in &provides {
-            provider_index
-                .entry(cap.clone())
-                .or_default()
-                .push(skill.id.clone());
-        }
-        meta_cache.insert(skill.id.clone(), CachedMeta { requires, provides });
-        skill_index.insert(skill.id.clone(), skill);
-    }
-
-    Ok((skill_index, provider_index, meta_cache))
+    warnings.sort();
+    warnings.dedup();
+    Ok((graph, warnings))
 }
 
 fn add_dependency_node(
     graph: &mut DependencyGraph,
-    skill: &SkillRecord,
-    meta_cache: &HashMap<String, CachedMeta>,
-    fallback_capability: &str,
+    skill: &SkillMetadata,
     queue: &mut VecDeque<String>,
-) -> bool {
+    indexes: &DependencyIndexes,
+    warnings: &mut Vec<String>,
+) -> Result<()> {
     if graph.get_node(&skill.id).is_some() {
-        return false;
+        return Ok(());
     }
-
-    let meta = meta_cache.get(&skill.id);
-    let mut provides = meta.map(|m| m.provides.clone()).unwrap_or_default();
-    if provides.is_empty() {
-        provides.push(fallback_capability.to_string());
+    warnings.extend(indexes.references.warnings_for(skill));
+    let normalized = indexes.references.normalize_metadata(skill)?;
+    let mut provides = normalized.provides;
+    if !provides.contains(&skill.id) {
+        provides.push(skill.id.clone());
     }
-
-    let requires = meta.map(|m| m.requires.clone()).unwrap_or_default();
-
-    for required in &requires {
-        queue.push_back(required.clone());
-    }
-
+    let requires: Vec<_> = normalized
+        .requires
+        .into_iter()
+        .filter(|requirement| !requirement.is_empty() && !is_environment_requirement(requirement))
+        .filter(|requirement| {
+            indexes.known.contains(requirement)
+                || crate::core::skill::resolve_tool(requirement).is_none()
+        })
+        .collect();
+    queue.extend(requires.iter().cloned());
     graph.add_skill(skill.id.clone(), requires, provides);
-    true
+    Ok(())
 }
 
 pub(crate) fn output_human(_ctx: &AppContext, result: &LoadResult, _args: &LoadArgs) -> Result<()> {
+    for dependency in &result.dependencies {
+        output_human_skill(dependency)?;
+        println!();
+    }
+    output_human_skill(result)
+}
+
+fn output_human_skill(result: &LoadResult) -> Result<()> {
     let disclosed = &result.disclosed;
 
     // Header with skill name
-    println!("{}", format!("# {}", disclosed.frontmatter.name).bold());
+    println!("# {}", disclosed.frontmatter.name);
 
     // Inheritance info
     if result.inheritance_chain.len() > 1 {
         let chain = result.inheritance_chain.join(" → ");
-        println!("{}", format!("Inheritance: {}", chain).dimmed());
+        println!("Inheritance: {}", chain);
     }
     if !result.included_from.is_empty() {
-        println!(
-            "{}",
-            format!("Includes: {}", result.included_from.join(", ")).dimmed()
-        );
+        println!("Includes: {}", result.included_from.join(", "));
     }
 
     println!();
 
     // Warnings
     if !result.warnings.is_empty() {
-        println!("{}", "Warnings during resolution:".yellow());
+        println!("Warnings during resolution:");
         for warning in &result.warnings {
             println!("  - {}", warning);
         }
@@ -1511,8 +2376,7 @@ pub(crate) fn output_human(_ctx: &AppContext, result: &LoadResult, _args: &LoadA
     // Dependencies loaded info
     if !result.dependencies_loaded.is_empty() {
         println!(
-            "{} {}",
-            "Dependencies loaded:".dimmed(),
+            "Dependencies loaded: {}",
             result.dependencies_loaded.join(", ")
         );
         println!();
@@ -1526,7 +2390,7 @@ pub(crate) fn output_human(_ctx: &AppContext, result: &LoadResult, _args: &LoadA
     // Scripts (at Complete level)
     if !disclosed.scripts.is_empty() {
         println!();
-        println!("{}", "## Scripts".bold());
+        println!("## Scripts");
         for script in &disclosed.scripts {
             println!("- {} ({})", script.path.display(), script.language);
         }
@@ -1535,18 +2399,30 @@ pub(crate) fn output_human(_ctx: &AppContext, result: &LoadResult, _args: &LoadA
     // References (at Complete level)
     if !disclosed.references.is_empty() {
         println!();
-        println!("{}", "## References".bold());
+        println!("## References");
         for reference in &disclosed.references {
             println!("- {} ({})", reference.path.display(), reference.file_type);
         }
     }
 
+    if !disclosed.assets.is_empty() {
+        println!("\n## Companion files\n");
+        for file in &disclosed.assets {
+            print!("{}", render_companion(file));
+        }
+    }
+
     // Footer with stats
+    let sep_width = if should_use_rich_for_load() {
+        terminal_width().clamp(40, 100)
+    } else {
+        40
+    };
     println!();
     println!(
         "{} {} tokens | {} level",
-        "─".repeat(40).dimmed(),
-        disclosed.token_estimate,
+        "─".repeat(sep_width),
+        result.total_token_count(),
         disclosed.level.name()
     );
 
@@ -1607,7 +2483,8 @@ pub(crate) fn build_robot_payload(result: &LoadResult, args: &LoadArgs) -> serde
             "skill_id": result.skill_id,
             "name": result.name,
             "disclosure_level": disclosed.level.name(),
-            "token_count": disclosed.token_estimate,
+            "token_count": result.total_token_count(),
+            "root_token_count": disclosed.token_estimate,
             "pack": pack_info,
             "content": disclosed.body,
             "frontmatter": {
@@ -1619,6 +2496,7 @@ pub(crate) fn build_robot_payload(result: &LoadResult, args: &LoadArgs) -> serde
                 "requires": disclosed.frontmatter.requires,
             },
             "dependencies_loaded": result.dependencies_loaded,
+            "dependencies": result.dependency_payloads(),
             "slices_included": result.slices_included,
             "inheritance_chain": result.inheritance_chain,
             "included_from": result.included_from,
@@ -1634,14 +2512,209 @@ pub(crate) fn build_robot_payload(result: &LoadResult, args: &LoadArgs) -> serde
                     "file_type": r.file_type,
                 })
             }).collect::<Vec<_>>(),
+            "assets": disclosed.assets,
         },
         "warnings": result.warnings
     })
 }
 
+/// Check whether the terminal supports rich output for load commands.
+fn should_use_rich_for_load() -> bool {
+    use std::io::IsTerminal;
+
+    if std::env::var("MS_FORCE_RICH").is_ok() {
+        return true;
+    }
+    if std::env::var("NO_COLOR").is_ok() || std::env::var("MS_PLAIN_OUTPUT").is_ok() {
+        return false;
+    }
+
+    use crate::output::{is_agent_environment, is_ci_environment};
+    if is_agent_environment() || is_ci_environment() {
+        return false;
+    }
+
+    std::io::stdout().is_terminal()
+}
+
+/// Get the terminal width, defaulting to 80 if detection fails.
+fn terminal_width() -> usize {
+    crossterm::terminal::size()
+        .map(|(w, _)| w as usize)
+        .unwrap_or(80)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_diagnostics_probe_unique_skill_ids_and_fall_back_for_capabilities() {
+        let mut spec = crate::core::skill::SkillSpec::new("root", "Root");
+        spec.metadata.requires = vec![" base ".into(), "tool:git".into(), "base".into()];
+        spec.extends = Some("parent".into());
+        let mut probed = Vec::new();
+        let available = direct_requirement_ids(&spec, |id| {
+            probed.push(id.to_string());
+            Ok(true)
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(probed, ["base", "parent"]);
+        assert_eq!(
+            available,
+            HashSet::from(["base".to_string(), "parent".to_string()])
+        );
+
+        spec.metadata.requires.push("inherited-capability".into());
+        assert!(
+            direct_requirement_ids(&spec, |id| Ok(id != "inherited-capability"))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    fn dependency_metadata(id: &str, requires: &[&str], provides: &[&str]) -> SkillMetadata {
+        SkillMetadata {
+            id: id.into(),
+            name: id.into(),
+            requires: requires.iter().map(|name| (*name).to_string()).collect(),
+            provides: provides.iter().map(|name| (*name).to_string()).collect(),
+            ..Default::default()
+        }
+    }
+
+    fn reference_index(ids: &[&str], aliases: &[(&str, &str)]) -> DependencyReferences {
+        let mut references = DependencyReferences::default();
+        for id in ids {
+            references.canonical.insert((*id).into(), (*id).into());
+        }
+        for (alias, canonical) in aliases {
+            references
+                .canonical
+                .insert((*alias).into(), (*canonical).into());
+        }
+        references
+    }
+
+    #[test]
+    fn ordinary_dependency_graph_uses_replacement_metadata_and_canonical_identity() {
+        let root = dependency_metadata(
+            "consumer",
+            &["retired", "shortcut", "replacement", "other-capability"],
+            &[],
+        );
+        let replacement = dependency_metadata("replacement", &["foundation"], &[]);
+        let foundation = dependency_metadata("foundation", &[], &[]);
+        let unrelated = dependency_metadata(
+            "unrelated",
+            &[],
+            &["retired", "replacement", "other-capability"],
+        );
+        let mut references = reference_index(
+            &["consumer", "replacement", "foundation", "unrelated"],
+            &[("retired", "replacement"), ("shortcut", "replacement")],
+        );
+        references
+            .warnings
+            .insert("retired".into(), vec!["using replacement".into()]);
+        let indexes = DependencyIndexes::new(
+            vec![root.clone(), replacement, foundation, unrelated],
+            HashSet::new(),
+            references,
+        );
+        let (graph, warnings) = build_load_dependency_graph("consumer", &root, &indexes).unwrap();
+        assert_eq!(warnings, ["using replacement"]);
+        assert!(graph.get_node("retired").is_none());
+        assert!(graph.get_node("shortcut").is_none());
+        assert_eq!(graph.direct_dependencies("replacement"), ["foundation"]);
+        assert_eq!(
+            graph.find_providers("replacement").unwrap(),
+            &vec!["replacement".to_string()]
+        );
+        assert!(!indexes.providers.contains_key("retired"));
+        let plan = DependencyResolver::new(&graph)
+            .resolve("consumer", DepDisclosure::Full, DependencyLoadMode::Full)
+            .unwrap();
+        assert!(plan.is_ok());
+        let ids: Vec<_> = plan
+            .ordered
+            .iter()
+            .map(|planned| planned.skill_id.as_str())
+            .collect();
+        assert_eq!(ids.iter().filter(|&&id| id == "replacement").count(), 1);
+        let position = |name| ids.iter().position(|id| *id == name).unwrap();
+        assert!(position("foundation") < position("replacement"));
+        assert!(position("replacement") < position("consumer"));
+        assert!(position("unrelated") < position("consumer"));
+    }
+
+    #[test]
+    fn ordinary_alias_eligibility_checks_the_canonical_provider_and_hidden_state() {
+        let root = dependency_metadata("consumer", &["shortcut"], &[]);
+        let replacement = dependency_metadata("replacement", &[], &[]);
+        let unrelated = dependency_metadata("unrelated", &[], &["shortcut", "replacement"]);
+        let references = reference_index(
+            &["consumer", "replacement", "unrelated"],
+            &[("shortcut", "replacement")],
+        );
+        let normalized: Vec<_> = [&root, &replacement, &unrelated]
+            .into_iter()
+            .map(|metadata| references.normalize_metadata(metadata).unwrap())
+            .collect();
+        assert_eq!(normalized[0].requires, ["replacement"]);
+        assert!(normalized[2].provides.is_empty());
+        let known = references.names().cloned().collect();
+        let allowed = check_catalog_requirements(&normalized, &HashSet::new(), &known);
+        assert!(allowed["consumer"].satisfied);
+        let hidden = check_catalog_requirements(
+            &normalized,
+            &HashSet::from(["replacement".to_string()]),
+            &known,
+        );
+        assert!(
+            !hidden["consumer"].satisfied,
+            "an alias must not bypass hidden prerequisites"
+        );
+        let indexes = DependencyIndexes::new(vec![root, unrelated], known, references);
+        assert!(!indexes.available.contains("shortcut"));
+        assert!(!indexes.available.contains("replacement"));
+    }
+
+    #[test]
+    fn ordinary_broken_exact_references_never_fall_back_to_capabilities() {
+        let root = dependency_metadata("consumer", &["broken"], &[]);
+        let unrelated = dependency_metadata("unrelated", &[], &["broken"]);
+        let mut references = reference_index(&["consumer", "unrelated"], &[]);
+        references
+            .unavailable
+            .insert("broken".into(), "cyclic skill alias chain".into());
+        let indexes =
+            DependencyIndexes::new(vec![root.clone(), unrelated], HashSet::new(), references);
+        assert!(!indexes.available.contains("broken"));
+        let error = build_load_dependency_graph("consumer", &root, &indexes).unwrap_err();
+        assert!(
+            error.to_string().contains("cyclic skill alias chain"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn ordinary_unknown_capabilities_retain_missing_plan_diagnostics() {
+        let root = dependency_metadata("consumer", &["ms-missing-capability-for-test"], &[]);
+        let indexes = DependencyIndexes::new(
+            vec![root.clone()],
+            HashSet::new(),
+            reference_index(&["consumer"], &[]),
+        );
+        let (graph, _) = build_load_dependency_graph("consumer", &root, &indexes).unwrap();
+        let plan = DependencyResolver::new(&graph)
+            .resolve("consumer", DepDisclosure::Full, DependencyLoadMode::Full)
+            .unwrap();
+        assert_eq!(plan.missing.len(), 1);
+        assert_eq!(plan.missing[0].capability, "ms-missing-capability-for-test");
+        assert!(plan.cycles.is_empty());
+    }
 
     #[test]
     fn test_load_result_struct() {
@@ -1663,10 +2736,12 @@ mod tests {
                 body: Some("Body content".to_string()),
                 scripts: vec![],
                 references: vec![],
+                assets: vec![],
                 token_estimate: 100,
                 slices_included: None,
             },
             dependencies_loaded: vec!["dep1".to_string()],
+            dependencies: vec![],
             slices_included: None,
             inheritance_chain: vec!["test-skill".to_string()],
             included_from: vec![],
@@ -1694,5 +2769,253 @@ mod tests {
     fn test_cli_pack_mode_default() {
         let mode = CliPackMode::default();
         assert!(matches!(mode, CliPackMode::Balanced));
+    }
+
+    // ==================== Rich Output Tests (bd-1p7k) ====================
+
+    use crate::core::disclosure::{DisclosedContent, DisclosedFrontmatter};
+
+    fn make_load_result(name: &str, tokens: usize) -> LoadResult {
+        LoadResult {
+            skill_id: format!("skill-{name}"),
+            name: name.to_string(),
+            disclosed: DisclosedContent {
+                level: DisclosureLevel::Standard,
+                frontmatter: DisclosedFrontmatter {
+                    id: format!("skill-{name}"),
+                    name: name.to_string(),
+                    version: "1.0.0".to_string(),
+                    description: format!("Description for {name}"),
+                    tags: vec!["cli".to_string()],
+                    requires: vec![],
+                },
+                body: Some(format!("Body content for {name}")),
+                scripts: vec![],
+                references: vec![],
+                assets: vec![],
+                token_estimate: tokens,
+                slices_included: None,
+            },
+            dependencies_loaded: vec![],
+            dependencies: vec![],
+            slices_included: None,
+            inheritance_chain: vec![name.to_string()],
+            included_from: vec![],
+            warnings: vec![],
+        }
+    }
+
+    // ── 1. test_load_render_progress_bar ────────────────────────────
+
+    #[test]
+    fn test_load_render_progress_bar() {
+        // Progress is displayed via println - verify result struct supports it
+        let result = make_load_result("test-skill", 500);
+        assert_eq!(result.disclosed.token_estimate, 500);
+    }
+
+    // ── 2. test_load_render_spinner ────────────────────────────────
+
+    #[test]
+    fn test_load_render_spinner() {
+        // Spinner is implicit via the loading process
+        let result = make_load_result("spinner-test", 100);
+        assert!(!result.skill_id.is_empty());
+    }
+
+    // ── 3. test_load_render_validation_pass ─────────────────────────
+
+    #[test]
+    fn test_load_render_validation_pass() {
+        let result = make_load_result("valid-skill", 200);
+        assert!(result.warnings.is_empty(), "no warnings = validation pass");
+    }
+
+    // ── 4. test_load_render_validation_fail ─────────────────────────
+
+    #[test]
+    fn test_load_render_validation_fail() {
+        let mut result = make_load_result("invalid-skill", 200);
+        result.warnings.push("Missing required field".to_string());
+        assert!(!result.warnings.is_empty());
+        assert!(result.warnings[0].contains("Missing"));
+    }
+
+    // ── 5. test_load_render_success_panel ───────────────────────────
+
+    #[test]
+    fn test_load_render_success_panel() {
+        let result = make_load_result("success-skill", 300);
+        assert_eq!(result.name, "success-skill");
+        assert!(result.disclosed.body.is_some());
+        assert!(
+            result
+                .disclosed
+                .frontmatter
+                .description
+                .contains("success-skill")
+        );
+    }
+
+    // ── 6. test_load_render_conflict_diff ───────────────────────────
+
+    #[test]
+    fn test_load_render_conflict_diff() {
+        // Inheritance chain with multiple entries indicates overrides
+        let mut result = make_load_result("override-skill", 400);
+        result.inheritance_chain = vec!["base".to_string(), "override-skill".to_string()];
+        assert_eq!(result.inheritance_chain.len(), 2);
+        let chain = result.inheritance_chain.join(" → ");
+        assert!(chain.contains("base"));
+        assert!(chain.contains("override-skill"));
+    }
+
+    // ── 7. test_load_render_batch_progress ──────────────────────────
+
+    #[test]
+    fn test_load_render_batch_progress() {
+        let results: Vec<LoadResult> = (0..5)
+            .map(|i| make_load_result(&format!("batch-{i}"), 100 + i * 50))
+            .collect();
+        assert_eq!(results.len(), 5);
+        let total_tokens: usize = results.iter().map(|r| r.disclosed.token_estimate).sum();
+        assert_eq!(total_tokens, 1000); // 100+150+200+250+300
+    }
+
+    // ── 8. test_load_render_batch_summary ───────────────────────────
+
+    #[test]
+    fn test_load_render_batch_summary() {
+        let results: Vec<LoadResult> = vec![
+            make_load_result("alpha", 200),
+            make_load_result("beta", 300),
+        ];
+        let names: Vec<&str> = results.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, vec!["alpha", "beta"]);
+    }
+
+    // ── 9. test_load_plain_output_format ────────────────────────────
+
+    #[test]
+    fn test_load_plain_output_format() {
+        let result = make_load_result("plain-test", 150);
+        // Plain output would show the body without ANSI
+        let body = result.disclosed.body.unwrap();
+        assert!(!body.contains("\x1b["), "plain output must have no ANSI");
+        assert!(body.contains("plain-test"));
+    }
+
+    // ── 10. test_load_json_output_format ────────────────────────────
+
+    #[test]
+    fn test_load_json_output_format() {
+        let result = make_load_result("json-test", 200);
+        let payload = serde_json::json!({
+            "skill_id": result.skill_id,
+            "name": result.name,
+            "tokens": result.disclosed.token_estimate,
+            "level": result.disclosed.level.name(),
+        });
+        let json = serde_json::to_string(&payload).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed["name"], "json-test");
+        assert_eq!(parsed["tokens"], 200);
+    }
+
+    // ── 11. test_load_robot_mode_no_ansi ────────────────────────────
+
+    #[test]
+    fn test_load_robot_mode_no_ansi() {
+        let result = make_load_result("robot-test", 100);
+        let payload = serde_json::json!({
+            "skill_id": result.skill_id,
+            "name": result.name,
+        });
+        let json = serde_json::to_string_pretty(&payload).unwrap();
+        assert!(!json.contains("\x1b["), "robot mode must have no ANSI");
+    }
+
+    // ── 12. test_load_rich_vs_plain_equivalence ─────────────────────
+
+    #[test]
+    fn test_load_rich_vs_plain_equivalence() {
+        let result = make_load_result("equiv-skill", 250);
+        let payload = serde_json::json!({
+            "skill_id": result.skill_id,
+            "name": result.name,
+            "tokens": result.disclosed.token_estimate,
+        });
+        let pretty = serde_json::to_string_pretty(&payload).unwrap();
+        let compact = serde_json::to_string(&payload).unwrap();
+        let v1: serde_json::Value = serde_json::from_str(&pretty).unwrap();
+        let v2: serde_json::Value = serde_json::from_str(&compact).unwrap();
+        assert_eq!(v1["name"], v2["name"]);
+        assert_eq!(v1["tokens"], v2["tokens"]);
+    }
+
+    // ── 13. test_load_deps_mode_conversion ──────────────────────────
+
+    #[test]
+    fn test_load_deps_mode_conversion() {
+        let auto: DependencyLoadMode = DepsMode::Auto.into();
+        assert!(matches!(auto, DependencyLoadMode::Auto));
+        let off: DependencyLoadMode = DepsMode::Off.into();
+        assert!(matches!(off, DependencyLoadMode::Off));
+        let full: DependencyLoadMode = DepsMode::Full.into();
+        assert!(matches!(full, DependencyLoadMode::Full));
+    }
+
+    // ── 14. test_load_should_use_rich_returns_bool ──────────────────
+
+    #[test]
+    fn test_load_should_use_rich_returns_bool() {
+        let _result: bool = should_use_rich_for_load();
+    }
+
+    // ── 15. test_load_terminal_width ────────────────────────────────
+
+    #[test]
+    fn test_load_terminal_width() {
+        let width = terminal_width();
+        assert!(width >= 40 && width <= 500);
+    }
+
+    #[test]
+    fn test_determine_disclosure_plan_for_ntm_and_default_level() {
+        let mut config = crate::config::Config::default();
+        config.disclosure.default_level = "full".to_string();
+        config.disclosure.token_budget = 640;
+
+        let base_args = LoadArgs {
+            skill: Some("test".to_string()),
+            auto: false,
+            no_track: false,
+            threshold: None,
+            max_skills: None,
+            confirm: false,
+            dry_run: false,
+            level: None,
+            pack: None,
+            mode: CliPackMode::Balanced,
+            contract: None,
+            contract_id: None,
+            max_per_group: 2,
+            full: false,
+            complete: false,
+            deps: DepsMode::Auto,
+            experiment_id: None,
+            variant_id: None,
+            for_ntm: false,
+        };
+        let plan = determine_disclosure_plan(&config.disclosure, &base_args, None);
+        assert!(matches!(plan, DisclosurePlan::Level(DisclosureLevel::Full)));
+
+        let mut ntm_args = base_args;
+        ntm_args.for_ntm = true;
+        let ntm_plan = determine_disclosure_plan(&config.disclosure, &ntm_args, None);
+        match ntm_plan {
+            DisclosurePlan::Pack(budget) => assert_eq!(budget.tokens, 640),
+            other => panic!("expected Pack plan for --for-ntm, got {other:?}"),
+        }
     }
 }

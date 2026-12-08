@@ -174,6 +174,28 @@ impl EvidenceCluster {
 
         true
     }
+
+    fn to_anti_pattern_cluster(&self, idx: usize) -> Option<AntiPatternCluster> {
+        let first = self.evidence.first()?;
+        let to_ctx = |ev: &AntiPatternEvidence| AntiPatternContext {
+            failed_action: ev.incident.failed_action.clone(),
+            failure_reason: Some(ev.incident.description.clone()),
+            conditions: Vec::new(),
+            correction: ev.incident.correction.clone(),
+            session_id: ev.session_id.clone(),
+            message_idx: ev.incident.message_indices.first().copied().unwrap_or(0),
+        };
+        let centroid = to_ctx(first);
+        let members = self.evidence.iter().map(to_ctx).collect();
+        let synthesized_conditions = extract_trigger_conditions(&self.evidence);
+        Some(AntiPatternCluster {
+            id: format!("cluster-{idx}"),
+            centroid,
+            members,
+            synthesized_conditions,
+            cohesion: 1.0,
+        })
+    }
 }
 
 /// Compute similarity between two action descriptions
@@ -206,8 +228,10 @@ fn compute_action_similarity(a: &str, b: &str) -> f32 {
 fn synthesize_from_clusters(clusters: Vec<EvidenceCluster>) -> Vec<AntiPattern> {
     clusters
         .into_iter()
-        .filter(|c| !c.evidence.is_empty())
-        .map(|cluster| {
+        .enumerate()
+        .filter(|(_, c)| !c.evidence.is_empty())
+        .map(|(idx, cluster)| {
+            let typed_cluster = cluster.to_anti_pattern_cluster(idx);
             // Generate rule from cluster
             let rule = synthesize_rule(&cluster);
 
@@ -219,12 +243,34 @@ fn synthesize_from_clusters(clusters: Vec<EvidenceCluster>) -> Vec<AntiPattern> 
                 ap.add_evidence(ev);
             }
 
-            // Extract failure modes
+            // Extract failure modes and trigger conditions
             ap.failure_modes = extract_failure_modes(&ap.evidence);
+            ap.trigger_conditions = typed_cluster.map_or_else(
+                || extract_trigger_conditions(&ap.evidence),
+                |tc| tc.synthesized_conditions,
+            );
 
             ap
         })
         .collect()
+}
+
+/// Extract trigger conditions from evidence context messages
+fn extract_trigger_conditions(evidence: &[AntiPatternEvidence]) -> Vec<Condition> {
+    let mut seen = std::collections::HashSet::new();
+    let mut conditions = Vec::new();
+    for ev in evidence {
+        for msg in &ev.incident.context.before {
+            let lower = msg.to_lowercase();
+            if lower.contains("if ") || lower.contains("when ") {
+                let desc = truncate(msg, 100);
+                if seen.insert(desc.clone()) {
+                    conditions.push(Condition::suggested(desc));
+                }
+            }
+        }
+    }
+    conditions
 }
 
 /// Synthesize a negative rule from a cluster
@@ -264,20 +310,40 @@ fn synthesize_rule(cluster: &EvidenceCluster) -> NegativeRule {
     };
 
     // Determine severity based on evidence count
-    let severity = if cluster.evidence.len() >= 3 {
+    let severity = if cluster.evidence.len() >= AntiPatternSeverity::Blocking.min_evidence_count() {
         AntiPatternSeverity::Warning
+    } else if cluster.evidence.len() >= AntiPatternSeverity::Advisory.min_evidence_count() {
+        AntiPatternSeverity::Advisory
     } else {
         AntiPatternSeverity::Advisory
     };
 
-    let mut rule = NegativeRule::new(statement, severity);
-
     // Add rationale from first evidence
-    rule.rationale = Some(first.incident.description.clone());
+    let mut rule =
+        NegativeRule::new(statement, severity).with_rationale(first.incident.description.clone());
 
     // Add "instead" from correction if available
     if let Some(correction) = &first.incident.correction {
-        rule.instead = Some(correction.clone());
+        rule = rule.with_instead(correction.clone());
+    }
+
+    if !first.incident.failed_action.trim().is_empty() {
+        let action = first.incident.failed_action.trim();
+        let kind = if action.starts_with("*.") || action.contains("**") {
+            types::PredicateKind::FilePattern
+        } else if action.starts_with('^') && action.ends_with('$') {
+            types::PredicateKind::Regex
+        } else if first.incident.context.location.is_some()
+            && action.split_whitespace().count() == 1
+        {
+            types::PredicateKind::ContextMatch
+        } else {
+            types::PredicateKind::CommandPattern
+        };
+        rule.predicate = Some(types::Predicate {
+            kind,
+            params: vec![first.incident.failed_action.clone()],
+        });
     }
 
     rule
@@ -427,5 +493,24 @@ mod tests {
         let japanese = "日本語テスト";
         let result = truncate(japanese, 3);
         assert_eq!(result, "日本語...");
+    }
+
+    #[test]
+    fn test_find_orphaned_and_link_to_pattern() {
+        let mut ap1 = AntiPattern::new(NegativeRule::new("Avoid X", AntiPatternSeverity::Warning));
+        let ap2 = AntiPattern::new(NegativeRule::new("Avoid Y", AntiPatternSeverity::Advisory));
+
+        let items = vec![ap1.clone(), ap2.clone()];
+        assert_eq!(find_orphaned(&items).len(), 2);
+
+        link_to_pattern(&mut ap1, PatternId::new("positive-skill-1"));
+        assert!(!ap1.is_orphaned());
+        assert_eq!(
+            ap1.constrains.as_ref().map(|p| p.0.as_str()),
+            Some("positive-skill-1")
+        );
+
+        let updated = vec![ap1, ap2];
+        assert_eq!(find_orphaned(&updated).len(), 1);
     }
 }

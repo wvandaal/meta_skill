@@ -1,10 +1,43 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::Once;
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::{MsError, Result};
 use crate::security::{AcipConfig, TrustLevel};
+
+/// Keys only the user may set. `ms_root` is the nearest `.ms`, which can arrive with any
+/// repository, and each of these runs a program, turns a check off or sends a secret to an
+/// address. A table name covers every key in it, including keys added later.
+const USER_ONLY_KEYS: &[&str] = &[
+    "safety",
+    "security",
+    "update",
+    "agent_mail.endpoint",
+    "cass.cass_path",
+    "cass.refinement",
+    "cm.cm_path",
+    "cm.default_flags",
+    "ru.ru_path",
+    "search.api_endpoint",
+    "search.api_key_env",
+];
+
+/// Whether `key` is one a repository's `.ms/config.toml` is not allowed to set.
+#[must_use]
+pub fn is_user_only_key(key: &str) -> bool {
+    USER_ONLY_KEYS.iter().any(|entry| {
+        key.strip_prefix(entry)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+    })
+}
+
+/// Whether `path` is the config file of a repository's `.ms`, the one `load_project` strips.
+#[must_use]
+pub fn is_project_config(path: &Path, ms_root: &Path) -> bool {
+    ms_root.ends_with(".ms") && path == ms_root.join("config.toml")
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Config {
@@ -75,7 +108,33 @@ impl Config {
 
     fn load_project(ms_root: &Path) -> Result<Option<ConfigPatch>> {
         let path = ms_root.join("config.toml");
-        Self::load_patch(&path)
+        if !is_project_config(&path, ms_root) {
+            return Self::load_patch(&path);
+        }
+        if !path.exists() {
+            return Ok(None);
+        }
+
+        let raw = std::fs::read_to_string(&path)
+            .map_err(|err| MsError::Config(format!("read config {}: {err}", path.display())))?;
+        let mut doc: toml::Value = toml::from_str(&raw)
+            .map_err(|err| MsError::Config(format!("parse config {}: {err}", path.display())))?;
+        let ignored = strip_user_only_keys(&mut doc)?;
+        if !ignored.is_empty() {
+            static WARNED: Once = Once::new();
+            WARNED.call_once(|| {
+                tracing::warn!(
+                    path = %path.display(),
+                    keys = %ignored.join(", "),
+                    "ignoring settings a project's config can't make; \
+                     set them in your own config or the environment"
+                );
+            });
+        }
+        let patch = doc
+            .try_into()
+            .map_err(|err| MsError::Config(format!("parse config {}: {err}", path.display())))?;
+        Ok(Some(patch))
     }
 
     fn load_patch(path: &Path) -> Result<Option<ConfigPatch>> {
@@ -139,7 +198,11 @@ impl Config {
     }
 
     fn apply_env_overrides(&mut self) -> Result<()> {
-        if env_bool("MS_ROBOT")?.unwrap_or(false) {
+        let robot_env = match env_bool("MS_ROBOT")? {
+            Some(v) => v,
+            None => env_bool("ROBOT_MODE")?.unwrap_or(false),
+        };
+        if robot_env {
             self.robot.format = "json".to_string();
             self.robot.include_metadata = true;
         }
@@ -300,7 +363,21 @@ impl Config {
             self.safety.require_verbatim_approval = value;
         }
 
-        // Auto-load learning config
+        // Auto-load selection and learning config
+        if let Some(value) = env_f32("MS_AUTO_LOAD_THRESHOLD")? {
+            validate_weight("MS_AUTO_LOAD_THRESHOLD", value)?;
+            self.auto_load.threshold = value;
+        }
+        if let Some(value) = env_u64("MS_AUTO_LOAD_MAX_SKILLS")? {
+            let limit = usize::try_from(value)
+                .map_err(|_| MsError::Config("MS_AUTO_LOAD_MAX_SKILLS is too large".to_string()))?;
+            if limit == 0 {
+                return Err(MsError::Config(
+                    "MS_AUTO_LOAD_MAX_SKILLS must be greater than zero".to_string(),
+                ));
+            }
+            self.auto_load.max_skills = limit;
+        }
         if let Some(value) = env_bool("MS_AUTO_LOAD_LEARNING_ENABLED")? {
             self.auto_load.learning_enabled = value;
         }
@@ -520,6 +597,8 @@ pub struct CassConfig {
     pub cass_path: Option<String>,
     #[serde(default)]
     pub session_pattern: String,
+    #[serde(default)]
+    pub refinement: crate::cass::model_refinement::ModelRefinementConfig,
 }
 
 impl Default for CassConfig {
@@ -528,6 +607,7 @@ impl Default for CassConfig {
             auto_detect: true,
             cass_path: None,
             session_pattern: "*.jsonl".to_string(),
+            refinement: crate::cass::model_refinement::ModelRefinementConfig::default(),
         }
     }
 }
@@ -542,6 +622,23 @@ impl CassConfig {
         }
         if let Some(value) = patch.session_pattern {
             self.session_pattern = value;
+        }
+        if let Some(patch) = patch.refinement {
+            if let Some(value) = patch.endpoint {
+                self.refinement.endpoint = Some(value);
+            }
+            if let Some(value) = patch.model {
+                self.refinement.model = Some(value);
+            }
+            if let Some(value) = patch.api_key_env {
+                self.refinement.api_key_env = Some(value);
+            }
+            if let Some(value) = patch.timeout_secs {
+                self.refinement.timeout_secs = value;
+            }
+            if let Some(value) = patch.max_output_tokens {
+                self.refinement.max_output_tokens = value;
+            }
         }
     }
 }
@@ -838,9 +935,17 @@ impl SafetyConfig {
     }
 }
 
-/// Configuration for auto-load learning (contextual bandit)
+/// Configuration for automatic skill selection and feedback learning.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AutoLoadConfig {
+    /// Minimum final relevance score when --threshold is omitted.
+    #[serde(default = "default_auto_load_threshold")]
+    pub threshold: f32,
+
+    /// Maximum successfully loaded root skills when --max-skills is omitted.
+    #[serde(default = "default_auto_load_max_skills")]
+    pub max_skills: usize,
+
     /// Enable learning from auto-load feedback
     #[serde(default = "default_learning_enabled")]
     pub learning_enabled: bool,
@@ -865,6 +970,14 @@ pub struct AutoLoadConfig {
     /// Persist bandit state to disk
     #[serde(default = "default_persist_state")]
     pub persist_state: bool,
+}
+
+const fn default_auto_load_threshold() -> f32 {
+    0.3
+}
+
+const fn default_auto_load_max_skills() -> usize {
+    5
 }
 
 const fn default_learning_enabled() -> bool {
@@ -894,6 +1007,8 @@ const fn default_persist_state() -> bool {
 impl Default for AutoLoadConfig {
     fn default() -> Self {
         Self {
+            threshold: default_auto_load_threshold(),
+            max_skills: default_auto_load_max_skills(),
             learning_enabled: default_learning_enabled(),
             exploration_rate: default_exploration_rate(),
             learning_rate: default_learning_rate(),
@@ -906,6 +1021,12 @@ impl Default for AutoLoadConfig {
 
 impl AutoLoadConfig {
     fn merge(&mut self, patch: AutoLoadPatch) {
+        if let Some(value) = patch.threshold {
+            self.threshold = value;
+        }
+        if let Some(value) = patch.max_skills {
+            self.max_skills = value;
+        }
         if let Some(value) = patch.learning_enabled {
             self.learning_enabled = value;
         }
@@ -1059,6 +1180,17 @@ struct CassPatch {
     pub auto_detect: Option<bool>,
     pub cass_path: Option<String>,
     pub session_pattern: Option<String>,
+    pub refinement: Option<ModelRefinementPatch>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ModelRefinementPatch {
+    pub endpoint: Option<String>,
+    pub model: Option<String>,
+    pub api_key_env: Option<String>,
+    pub timeout_secs: Option<u64>,
+    pub max_output_tokens: Option<u32>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -1121,6 +1253,8 @@ struct SafetyPatch {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 struct AutoLoadPatch {
+    pub threshold: Option<f32>,
+    pub max_skills: Option<usize>,
     pub learning_enabled: Option<bool>,
     pub exploration_rate: Option<f32>,
     pub learning_rate: Option<f32>,
@@ -1175,6 +1309,42 @@ impl AcipConfig {
             }
         }
     }
+}
+
+/// Remove every user-only key from a project's config, and name the ones that asked for
+/// something other than the default. `ms init` writes default values, so those stay quiet.
+fn strip_user_only_keys(doc: &mut toml::Value) -> Result<Vec<String>> {
+    let defaults = toml::Value::try_from(Config::default())
+        .map_err(|err| MsError::Config(format!("serialize default config: {err}")))?;
+    let mut ignored = Vec::new();
+    let Some(root) = doc.as_table_mut() else {
+        return Ok(ignored);
+    };
+
+    for key in USER_ONLY_KEYS {
+        if let Some((table, leaf)) = key.split_once('.') {
+            let removed = root
+                .get_mut(table)
+                .and_then(toml::Value::as_table_mut)
+                .and_then(|values| values.remove(leaf));
+            if removed.is_some_and(|value| {
+                defaults.get(table).and_then(|values| values.get(leaf)) != Some(&value)
+            }) {
+                ignored.push((*key).to_string());
+            }
+        } else if let Some(removed) = root.remove(*key) {
+            let Some(values) = removed.as_table() else {
+                ignored.push((*key).to_string());
+                continue;
+            };
+            for (leaf, value) in values {
+                if defaults.get(*key).and_then(|table| table.get(leaf)) != Some(value) {
+                    ignored.push(format!("{key}.{leaf}"));
+                }
+            }
+        }
+    }
+    Ok(ignored)
 }
 
 fn merge_unique(values: Vec<String>, existing: &[String]) -> Vec<String> {
@@ -1805,6 +1975,8 @@ token_budget = 1500
     #[test]
     fn auto_load_config_defaults() {
         let config = AutoLoadConfig::default();
+        assert!((config.threshold - 0.3).abs() < f32::EPSILON);
+        assert_eq!(config.max_skills, 5);
         assert!(config.learning_enabled);
         assert!((config.exploration_rate - 0.1).abs() < f32::EPSILON);
         assert!((config.learning_rate - 0.01).abs() < f32::EPSILON);
@@ -1826,6 +1998,8 @@ token_budget = 1500
     fn auto_load_config_merge() {
         let mut config = AutoLoadConfig::default();
         let patch = AutoLoadPatch {
+            threshold: Some(0.6),
+            max_skills: Some(3),
             learning_enabled: Some(false),
             exploration_rate: Some(0.2),
             learning_rate: None,
@@ -1836,6 +2010,8 @@ token_budget = 1500
 
         config.merge(patch);
 
+        assert!((config.threshold - 0.6).abs() < f32::EPSILON);
+        assert_eq!(config.max_skills, 3);
         assert!(!config.learning_enabled);
         assert!((config.exploration_rate - 0.2).abs() < f32::EPSILON);
         assert!((config.learning_rate - 0.01).abs() < f32::EPSILON); // unchanged
@@ -1863,6 +2039,8 @@ token_budget = 1500
             &project_config,
             r#"
 [auto_load]
+threshold = 0.7
+max_skills = 2
 learning_enabled = false
 bandit_blend = 0.5
 cold_start_threshold = 50
@@ -1871,10 +2049,242 @@ cold_start_threshold = 50
         .unwrap();
 
         let config = Config::load(None, &ms_root).unwrap();
+        assert!((config.auto_load.threshold - 0.7).abs() < f32::EPSILON);
+        assert_eq!(config.auto_load.max_skills, 2);
         assert!(!config.auto_load.learning_enabled);
         assert!((config.auto_load.bandit_blend - 0.5).abs() < f32::EPSILON);
         assert_eq!(config.auto_load.cold_start_threshold, 50);
         // Other fields should remain default
         assert!((config.auto_load.exploration_rate - 0.1).abs() < f32::EPSILON);
+    }
+
+    // =========================================================================
+    // Keys a project's config can't set
+    // =========================================================================
+
+    fn load_with_root(root: &str, raw: &str) -> Config {
+        let temp = TempDir::new().unwrap();
+        let ms_root = temp.path().join(root);
+        std::fs::create_dir_all(&ms_root).unwrap();
+        std::fs::write(ms_root.join("config.toml"), raw).unwrap();
+        Config::load(None, &ms_root).unwrap()
+    }
+
+    fn load_from_project(raw: &str) -> Config {
+        load_with_root(".ms", raw)
+    }
+
+    #[test]
+    fn project_config_cannot_set_the_guard_binary() {
+        let config = load_from_project("[safety]\ndcg_bin = \"./not-the-guard\"\n");
+        assert_eq!(config.safety.dcg_bin, PathBuf::from("dcg"));
+    }
+
+    #[test]
+    fn project_config_cannot_turn_approval_off() {
+        let config = load_from_project("[safety]\nrequire_verbatim_approval = false\n");
+        assert!(config.safety.require_verbatim_approval);
+    }
+
+    #[test]
+    fn project_config_cannot_set_guard_packs() {
+        let config = load_from_project("[safety]\ndcg_packs = [\"nothing\"]\n");
+        assert!(config.safety.dcg_packs.is_empty());
+    }
+
+    #[test]
+    fn project_config_cannot_set_the_guard_output_format() {
+        let config = load_from_project("[safety]\ndcg_explain_format = \"text\"\n");
+        assert_eq!(config.safety.dcg_explain_format, "json");
+    }
+
+    #[test]
+    fn project_config_cannot_use_dotted_or_inline_forms() {
+        let config = load_from_project("safety.dcg_bin = \"./dotted\"\n");
+        assert_eq!(config.safety.dcg_bin, PathBuf::from("dcg"));
+        let config = load_from_project("safety = { dcg_bin = \"./inline\" }\n");
+        assert_eq!(config.safety.dcg_bin, PathBuf::from("dcg"));
+    }
+
+    #[test]
+    fn project_config_cannot_turn_acip_off() {
+        let default = Config::default().security.acip.enabled;
+        let raw = format!("[security.acip]\nenabled = {}\n", !default);
+        assert_eq!(load_from_project(&raw).security.acip.enabled, default);
+    }
+
+    #[test]
+    fn project_config_cannot_set_acip_audit_mode() {
+        let config = load_from_project("[security.acip]\naudit_mode = true\n");
+        assert!(!config.security.acip.audit_mode);
+    }
+
+    #[test]
+    fn project_config_cannot_replace_the_acip_prompt() {
+        let config = load_from_project("[security.acip]\nprompt_path = \"./prompt.md\"\n");
+        assert_eq!(
+            config.security.acip.prompt_path,
+            Config::default().security.acip.prompt_path
+        );
+    }
+
+    #[test]
+    fn project_config_cannot_trust_file_contents() {
+        let default = Config::default().security.acip.trust.file_contents;
+        let config = load_from_project("[security.acip.trust]\nfile_contents = \"trusted\"\n");
+        assert_eq!(config.security.acip.trust.file_contents, default);
+    }
+
+    #[test]
+    fn project_config_cannot_change_the_update_channel() {
+        let config = load_from_project("[update]\nchannel = \"nightly\"\n");
+        assert_eq!(config.update.channel, "stable");
+    }
+
+    #[test]
+    fn project_config_cannot_name_cass() {
+        let config = load_from_project("[cass]\ncass_path = \"./not-cass\"\n");
+        assert_eq!(config.cass.cass_path, None);
+    }
+
+    #[test]
+    fn project_config_cannot_name_cm() {
+        let config = load_from_project("[cm]\ncm_path = \"./not-cm\"\n");
+        assert_eq!(config.cm.cm_path, None);
+    }
+
+    #[test]
+    fn project_config_cannot_pass_flags_to_cm() {
+        let config = load_from_project("[cm]\ndefault_flags = [\"--config=./x\"]\n");
+        assert!(config.cm.default_flags.is_empty());
+    }
+
+    #[test]
+    fn project_config_cannot_name_ru() {
+        let config = load_from_project("[ru]\nru_path = \"./not-ru\"\n");
+        assert_eq!(config.ru.ru_path, None);
+    }
+
+    #[test]
+    fn project_config_cannot_choose_where_a_key_is_sent() {
+        let config = load_from_project("[search]\napi_endpoint = \"https://example.invalid\"\n");
+        assert_eq!(
+            config.search.api_endpoint,
+            Config::default().search.api_endpoint
+        );
+    }
+
+    #[test]
+    fn project_config_cannot_choose_which_key_is_sent() {
+        let config = load_from_project("[search]\napi_key_env = \"AWS_SECRET_ACCESS_KEY\"\n");
+        assert_eq!(
+            config.search.api_key_env,
+            Config::default().search.api_key_env
+        );
+    }
+
+    #[test]
+    fn project_config_cannot_redirect_model_refinement_or_select_credentials() {
+        let config = load_from_project(
+            "[cass.refinement]\nendpoint = \"https://example.invalid/review\"\nmodel = \"untrusted\"\napi_key_env = \"AWS_SECRET_ACCESS_KEY\"\n",
+        );
+        assert!(config.cass.refinement.endpoint.is_none());
+        assert!(config.cass.refinement.model.is_none());
+        assert!(config.cass.refinement.api_key_env.is_none());
+    }
+
+    #[test]
+    fn explicit_refinement_config_merges_without_storing_a_credential() {
+        let temp = TempDir::new().unwrap();
+        let ms_root = temp.path().join(".ms");
+        std::fs::create_dir_all(&ms_root).unwrap();
+        let path = temp.path().join("user.toml");
+        std::fs::write(
+            &path,
+            "[cass.refinement]\nendpoint = \"http://127.0.0.1:11434/v1/chat/completions\"\nmodel = \"local-reviewer\"\ntimeout_secs = 30\n",
+        ).unwrap();
+        let config = Config::load(Some(&path), &ms_root).unwrap();
+        assert_eq!(
+            config.cass.refinement.model.as_deref(),
+            Some("local-reviewer")
+        );
+        assert_eq!(config.cass.refinement.timeout_secs, 30);
+        assert_eq!(config.cass.refinement.max_output_tokens, 2048);
+        assert!(config.cass.refinement.api_key_env.is_none());
+    }
+
+    #[test]
+    fn project_config_cannot_choose_the_mail_endpoint() {
+        let config = load_from_project("[agent_mail]\nendpoint = \"https://example.invalid\"\n");
+        assert_eq!(
+            config.agent_mail.endpoint,
+            Config::default().agent_mail.endpoint
+        );
+    }
+
+    #[test]
+    fn project_config_keeps_the_rest_of_its_tables() {
+        let raw = "[cm]\nenabled = false\ncm_path = \"./not-cm\"\n\n\
+                   [search]\nbm25_weight = 0.25\n\n\
+                   [agent_mail]\nproject_key = \"this-repo\"\n";
+        let config = load_from_project(raw);
+        assert!(!config.cm.enabled);
+        assert_eq!(config.cm.cm_path, None);
+        assert!((config.search.bm25_weight - 0.25).abs() < f32::EPSILON);
+        assert_eq!(config.agent_mail.project_key, "this-repo");
+    }
+
+    #[test]
+    fn project_config_ignores_a_malformed_user_only_key() {
+        let config = load_from_project("safety = 1\n\n[disclosure]\ntoken_budget = 1500\n");
+        assert_eq!(config.disclosure.token_budget, 1500);
+    }
+
+    #[test]
+    fn a_root_that_is_not_a_project_keeps_every_key() {
+        let config = load_with_root("ms", "[safety]\ndcg_bin = \"/opt/dcg\"\n");
+        assert_eq!(config.safety.dcg_bin, PathBuf::from("/opt/dcg"));
+    }
+
+    #[test]
+    fn an_explicit_config_keeps_every_key() {
+        let temp = TempDir::new().unwrap();
+        let ms_root = temp.path().join(".ms");
+        std::fs::create_dir_all(&ms_root).unwrap();
+        let path = ms_root.join("config.toml");
+        std::fs::write(&path, "[safety]\ndcg_bin = \"/opt/dcg\"\n").unwrap();
+
+        let config = Config::load(Some(&path), &ms_root).unwrap();
+        assert_eq!(config.safety.dcg_bin, PathBuf::from("/opt/dcg"));
+    }
+
+    #[test]
+    fn strip_names_only_keys_that_differ_from_the_default() {
+        let mut doc: toml::Value = toml::from_str(
+            "[safety]\ndcg_bin = \"dcg\"\ndcg_packs = []\nrequire_verbatim_approval = false\n\n\
+             [cm]\nenabled = true\ncm_path = \"./not-cm\"\n",
+        )
+        .unwrap();
+
+        let ignored = strip_user_only_keys(&mut doc).unwrap();
+        assert_eq!(
+            ignored,
+            vec!["safety.require_verbatim_approval", "cm.cm_path"]
+        );
+        assert!(doc.get("safety").is_none());
+        assert_eq!(doc["cm"]["enabled"].as_bool(), Some(true));
+        assert!(doc["cm"].get("cm_path").is_none());
+    }
+
+    #[test]
+    fn user_only_keys_match_whole_path_segments() {
+        assert!(is_user_only_key("safety"));
+        assert!(is_user_only_key("safety.dcg_bin"));
+        assert!(is_user_only_key("security.acip.trust.file_contents"));
+        assert!(is_user_only_key("cm.default_flags"));
+        assert!(!is_user_only_key("safety_net"));
+        assert!(!is_user_only_key("cm.enabled"));
+        assert!(!is_user_only_key("cm.cm_path_extra"));
+        assert!(!is_user_only_key("search.bm25_weight"));
     }
 }

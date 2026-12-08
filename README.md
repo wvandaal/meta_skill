@@ -6,7 +6,6 @@
 
 <div align="center">
 
-[![CI](https://github.com/Dicklesworthstone/meta_skill/actions/workflows/ci.yml/badge.svg)](https://github.com/Dicklesworthstone/meta_skill/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT%2BOpenAI%2FAnthropic%20Rider-blue.svg)](./LICENSE)
 
 </div>
@@ -26,8 +25,11 @@ cargo install --path .
 cargo run -- <COMMAND>
 ```
 
-<p><em>Works on Linux, macOS, and Windows. Requires Rust 1.85+ (Edition 2024).</em></p>
+<p><em>Works on Linux, macOS, and Windows. Requires the pinned <code>nightly-2026-08-31</code> toolchain (Edition 2024; manifest API floor Rust 1.89).</em></p>
 </div>
+
+To verify signed published binaries and their version/help output, see
+[Published release consumer checks](docs/published-release-checks.md).
 
 ---
 
@@ -159,13 +161,13 @@ ms mcp serve              # stdio transport for Claude Code
 ms mcp serve --port 8080  # HTTP transport for other integrations
 ```
 
-The server exposes six tools that agents can call directly:
-- `search`: Query skills with hybrid search
-- `load`: Retrieve skill content with progressive disclosure
-- `evidence`: Get provenance for a skill
-- `list`: Enumerate available skills
-- `show`: Full skill details
-- `doctor`: Health check
+The server exposes tools for retrieval, learning, and maintenance. Run
+`ms mcp tools` to inspect their current schemas:
+
+- Retrieval: `search`, `load`, `evidence`, `list`, and `show`
+- Learning: `suggest` and `feedback`
+- Maintenance: `index`, `lint`, `validate`, `doctor`, and `dedup`
+- Configuration and policy: `config`, `safety`, and `security`
 
 This means Claude, Codex, and other MCP-aware agents can use ms as a native tool, not a string-parsing exercise.
 
@@ -222,6 +224,16 @@ The extraction pipeline:
 3. Extracts patterns with uncertainty quantification
 4. Synthesizes into structured skill format
 5. Links evidence back to source sessions
+
+A canonical spec also compiles to agent-specific documents without initializing `ms`. The default `generic-md` target reproduces the package’s `SKILL.md`. The Claude and OpenAI targets use the normalized skill ID as the frontmatter name. Place the file in a skill directory with that name. The Cursor target emits an on-demand project rule.
+
+```bash
+ms compile skill.spec.json --target claude --out SKILL.md
+ms compile skill.spec.json --target openai --out SKILL.md
+ms compile skill.spec.json --target cursor --out review.mdc --context-dir .
+```
+
+For an agent export with conditional blocks, pass `--context-dir` to choose the project whose files and dependencies determine the exported instructions. Add `--lens spec.lens.json` to write each emitted block’s ID and UTF-8 byte range alongside the document. Regenerate a conditional export when the context changes. For a skill that extends or includes others, pass each referenced canonical file with `--with-spec FILE`. For example, `ms compile child.json --with-spec parent.json --with-spec common.json --target claude --out SKILL.md` resolves nested references by skill ID.
 
 ### 3. Bundle Import
 
@@ -422,16 +434,65 @@ ms feedback list --skill rust-error-handling
 ms outcome rust-error-handling --success
 ms outcome rust-error-handling --failure
 
-# Experiments
-ms experiment create rust-error-handling --variant control --variant concise
+# Recompute quality using observed outcomes and explicit feedback
+ms quality rust-error-handling --update
+ms quality --all --update
+
+# Experiments (index both source skills first)
+ms experiment create rust-error-handling --variant control --variant concise \
+  --variant-skill concise=rust-error-handling-concise
 ms experiment list
 ms experiment status <experiment-id> --metric task_success
 ms experiment assign <experiment-id> --context ./context.json
 ms experiment load <experiment-id> --context ./context.json --pack 800 --contract debug
+ms experiment load <experiment-id> --variant concise --complete
 ms experiment record <experiment-id> control --metric task_success=true
-ms experiment conclude <experiment-id> --winner control
 ms load rust-error-handling --experiment-id <experiment-id> --variant-id control
+ms experiment conclude <experiment-id> --winner control
 ```
+
+Quality scoring reads canonical indexed packages, including archive-only skills.
+Successful uses, failed uses, and explicit feedback affect the usage component;
+loads without an outcome remain unknown. `ms quality --update` stores the new
+scores for search and recommendation filters, and reindexing retains these
+observations. The breakdown reports the observed counts, success rate, feedback
+score, and their weight. Explicit file paths can preview unindexed packages, but
+updating a registered score requires that the source match its canonical package.
+
+`--variant-skill variant=skill` binds a variant to a canonical indexed skill ID
+(aliases are resolved when the experiment is created). Unmapped variants use the
+base skill, so labels alone do not create different content. Newly created
+skill-scope experiments pin each variant's resolved spec, including inheritance
+and includes, and its captured companion files. Changed or missing content is rejected before
+recording a load or assignment; create a new experiment to compare a revision.
+Runtime overlays and prerequisite loading retain the normal `ms load` behavior.
+`--variant` selects a specific variant for reproducible loading; omitting it uses
+the allocation strategy. Paused or concluded experiments cannot assign or load
+variants.
+
+Slice experiments replace a single canonical block while retaining the base
+skill's metadata, companions, and all other blocks. Use a block ID that exists in
+both indexed specs:
+
+```bash
+ms experiment create rust-error-handling --scope slice --scope-id rules-block-1 \
+  --variant control --variant concise \
+  --variant-skill concise=rust-error-handling-concise
+ms experiment load <experiment-id> --variant concise
+ms experiment load <experiment-id> --variant concise --pack 800
+ms load rust-error-handling --experiment-id <experiment-id> --variant-id concise --full
+
+```
+
+The slice pin covers the resolved base, its captured companions, and the selected
+donor block. Changes elsewhere in the donor skill do not affect the trial.
+Missing or ambiguous block IDs and unsatisfied slice prerequisites fail at
+creation. Slice loads default to full disclosure; explicit minimal, overview,
+and standard views are rejected because they can omit or truncate the treatment.
+Packing adds the selected ID to any existing contract's mandatory slices and
+includes its prerequisite closure. An insufficient budget, a false condition, or
+an overlay that changes the tested block fails before recording usage or an
+assignment. Other overlays and dependency loading retain normal behavior.
 
 Metrics and outcomes:
 - Use `--metric key=value` pairs on `ms experiment record`. Values can be booleans, numbers, or strings.
@@ -442,7 +503,11 @@ Metrics and outcomes:
 
 Robot payloads:
 - `ms experiment load --robot` returns the usual `ms load` JSON plus an `experiment` block:
-  - `experiment.id`, `experiment.metric`, `experiment.variant`, and the assignment `event`.
+  - `experiment.id`, `experiment.scope`, `experiment.scope_id`, `experiment.metric`,
+    `experiment.variant`, and the assignment `event`.
+  - Variants include `skill_id` and `content_hash`; usage records attribute the
+    actual loaded skill to the selected experiment and variant. For slice trials,
+    the loaded skill is the base and the variant's `skill_id` identifies the donor.
 
 # Bandit state
 ```bash
@@ -510,6 +575,24 @@ ms conflicts resolve <skill> --strategy prefer-local --apply
 ms machine info                      # Machine identity
 ```
 
+Select which skills a remote exchanges with repeatable skill-ID globs:
+
+```bash
+ms remote add team /path/to/team-archive --type filesystem \
+  --include 'rust-*' --include 'shared-*' --exclude '*-private'
+ms sync team --dry-run
+```
+
+An empty include list selects all skill IDs; exclusions take precedence. The
+selection applies to pushes, pulls, deletions, and queued cloud uploads. Excluded
+skills stay untouched on both sides, and their queued changes remain paused until
+they are included again. These filters work with filesystem, Git, and JFP Cloud
+remotes; RU operates on whole repositories and rejects skill filters.
+
+Set `sync_skills = false` under `[sync]` in `sync.toml` to pause skill sync before
+contacting a remote. Cloud cursors, revisions, and offline queues belong to a
+remote name and URL; use a new remote name when switching cloud destinations.
+
 #### RU (Repo Updater) Backend
 
 If you use `ru` for repo sync, configure it in `config.toml`:
@@ -538,8 +621,36 @@ Expose skills as native tools for AI agents:
 
 ```bash
 ms mcp serve                         # Start MCP server (stdio transport)
-ms mcp serve --port 8080             # HTTP transport
+ms mcp serve --port 8080              # Streamable HTTP on localhost
+ms mcp serve --tcp-port 9847          # Newline-delimited JSON-RPC over raw TCP
+ms mcp tools                         # Inspect available tool schemas
 ```
+
+HTTP listens at `http://127.0.0.1:8080/mcp`. It binds to the loopback interface,
+validates Host and Origin, and bounds request sizes and connection admission.
+Each accepted request receives a JSON response; legacy notifications receive an
+empty HTTP 202 response. `--port` and `--tcp-port` select mutually exclusive
+transports. Use `--port 0 --debug` to choose a free port and print its endpoint
+to stderr.
+
+The stateless MCP `2026-07-28` profile works over all three transports. Clients
+can call `server/discover` directly, and every request supplies its protocol
+version and client capabilities in `params._meta`. HTTP also requires matching
+`MCP-Protocol-Version` and `Mcp-Method` headers, plus `Mcp-Name` for named
+operations such as `tools/call`. For example:
+
+```bash
+curl http://127.0.0.1:8080/mcp \
+  -H 'Content-Type: application/json' \
+  -H 'Accept: application/json, text/event-stream' \
+  -H 'MCP-Protocol-Version: 2026-07-28' \
+  -H 'Mcp-Method: server/discover' \
+  --data '{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}'
+```
+
+Clients using the initialization handshake can negotiate `2025-11-25` over
+HTTP or `2024-11-05` over stdio and raw TCP. Tool behavior is shared across the
+transports, including refreshing long-running servers after external writes.
 
 ### Maintenance
 
@@ -549,8 +660,15 @@ ms doctor --fix                      # Auto-repair issues
 ms backup create                     # Snapshot ms state
 ms backup list                       # List backups
 ms backup restore --latest --approve # Restore latest snapshot
+ms backup recover                    # Preview an interrupted restore's recovery
+ms backup recover --approve          # Complete the recorded restore or rollback
+ms compile skill.spec.json --out SKILL.md  # Render a canonical spec without a workspace
 ms fmt                               # Normalize skill formatting
 ms diff skill-a skill-b              # Semantic diff
+ms version history rust-error-handling --limit 10  # Inspect archived package revisions
+ms version diff rust-error-handling <revision>     # Compare an archived revision with HEAD
+ms version restore rust-error-handling <revision> # Preview one package's historical restoration
+ms version restore rust-error-handling <revision> --approve # Restore that complete package
 ms migrate                           # Upgrade skill spec versions
 ms prune list                        # List prunable data
 ms prune analyze                     # Analyze pruning candidates
@@ -561,9 +679,90 @@ ms prune apply merge:a,b --approve   # Apply a proposal (merge/deprecate/split)
 ms prune purge all --older-than 30 --approve
 ms validate rust-error-handling      # Schema validation
 ms validate rust-error-handling --ubs  # With static analysis
+ms requirements rust-error-handling  # Check effective prerequisites and composition
+ms requirements --all --format json  # Diagnose the catalog; nonzero on unmet requirements
 ms test rust-error-handling          # Run skill tests
 ms update --check                    # Check for CLI updates
 ```
+
+Skill requirement checks resolve committed canonical packages, inheritance,
+includes, overlays, and aliases before evaluating prerequisites. An unusable or
+retired provider cannot make a downstream skill or capability appear available.
+Missing composition sources and corrupt packages remain visible in the catalog
+report. Skill checks return a nonzero exit status when a required condition fails;
+JSON mode emits one complete report, including failures. Optional context hints
+do not fail a check, and executable version diagnostics retain the command safety
+gate.
+
+Skill tests use the same canonical loader as `ms load`, including nested `if`
+branches, disclosure levels, token budgets, prerequisites, and captured companion
+files. Test loads leave usage tracking and resolution-cache persistence disabled.
+Content assertions inspect the disclosed text; omitted sections or unrecorded
+measurements cannot produce a passing assertion. For example:
+
+```yaml
+steps:
+  - load_skill:
+      level: full
+      budget: 800
+      context:
+        cwd: ./example-project
+  - assert:
+      skill_loaded: true
+      content_contains: "Run the validation command"
+      content_not_contains: "Obsolete workaround"
+      sections_present: [rules]
+      tokens_used_lt: 801
+```
+
+Use `level: complete` to include captured scripts and references. Prerequisites
+use the loader's default overview disclosure. `context.cwd` selects the project
+directory used for conditional content without changing the test process directory.
+
+Backups contain a self-contained database snapshot and checksums for their
+payloads. Restore validates and stages the complete snapshot before replacing
+live files, refuses to run while another database connection is open, and
+retains the previous generation with recovery paths recorded in its journal.
+Close other `ms` commands and MCP servers before restoring. Failed file
+installation attempts roll back the replacement; an interrupted restore leaves a journal
+that blocks normal store opening until the retained state is recovered.
+Run `ms backup recover` to inspect that journal without opening the database or
+changing files. After closing other `ms` commands and MCP servers, use
+`ms backup recover --approve` to finish the recorded restore or rollback.
+Recovery verifies paths, file types, checksums, and both database generations
+before continuing; ambiguous or altered files remain untouched for manual
+inspection. It can resume a restore interrupted while the live `ms.db` is absent,
+and retains the journal and staged files if another interruption occurs.
+Journals created before this recovery format lack the required integrity
+fingerprints and still require manual recovery. Starting a new restore currently
+requires the live `ms.db` file to exist (it may be corrupt).
+
+`ms version history` reports changes to the exact skill ID along the archive's
+first-parent history, including provenance, companion-only updates, and deleted
+packages. Use its revision IDs with `ms version diff <skill-id> <from> [to]`;
+`to` defaults to the archive's `HEAD`. Diffs show canonical metadata and block
+changes, provenance, and companion paths, hashes, and executable permissions.
+These commands inspect committed archive objects, so unsaved source edits do
+not affect the result. Aliases are not followed, which keeps retired IDs and
+their replacements independently inspectable. Missing legacy companion
+snapshots are reported as unknown (`null`), distinct from a captured empty
+package. Add `--robot` for structured history or field changes with JSON Pointer
+paths.
+
+`ms version restore <skill-id> <revision>` previews restoring one complete
+archived package. Add `--approve` to publish its canonical specification,
+provenance, and captured companion files as a new revision, and refresh search
+for the skill and its dependents. Other skills and the existing archive history
+are preserved. The command validates the historical package and dependency
+resolution before publication, and refuses unpublished changes in the selected
+archive package. Historical revisions without explicit provenance or companion
+snapshots cannot be restored as complete packages.
+
+Restoration updates the managed store. A later `ms index` imports the authoring
+source again, including when a watcher detects a new source change. To keep the
+restored content through future imports, update that source to the intended
+version. Restoring a package does not pin its version or alter its existing
+deprecation and alias policy.
 
 ---
 

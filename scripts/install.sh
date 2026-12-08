@@ -22,11 +22,6 @@ REPO="Dicklesworthstone/meta_skill"
 BINARY_NAME="ms"
 DEFAULT_INSTALL_DIR="${HOME}/.local/bin"
 
-# Allow sourcing without running (for testing)
-if [[ "${1:-}" == "--source-only" ]]; then
-    return 0 2>/dev/null || exit 0
-fi
-
 # Colors (respect NO_COLOR)
 if [[ -z "${NO_COLOR:-}" ]] && [[ -t 1 ]]; then
     RED='\033[0;31m'
@@ -114,9 +109,67 @@ detect_platform() {
     echo "${arch}-${os}"
 }
 
-# Fetch latest version from GitHub API
+is_release_version() {
+    local version="${1#v}"
+    [[ "$version" =~ ^[0-9]+[.][0-9]+[.][0-9]+(-[0-9A-Za-z][0-9A-Za-z.-]*)?([+][0-9A-Za-z][0-9A-Za-z.-]*)?$ ]]
+}
+
+normalize_version() {
+    local version="$1"
+
+    if [[ "$version" == "latest" ]]; then
+        echo "latest"
+        return 0
+    fi
+
+    if ! is_release_version "$version"; then
+        die "Invalid version: $version (expected vX.Y.Z or X.Y.Z)"
+    fi
+
+    echo "v${version#v}"
+}
+
+require_option_value() {
+    local option="$1"
+    local value="${2:-}"
+
+    if [[ -z "$value" || "$value" == --* ]]; then
+        die "$option requires a value"
+    fi
+}
+
+fetch_latest_version_from_redirect() {
+    local effective_url version
+
+    if command -v curl >/dev/null 2>&1; then
+        effective_url=$(curl -fsSL -o /dev/null -w '%{url_effective}' "https://github.com/${REPO}/releases/latest" 2>/dev/null) || return 1
+    elif command -v wget >/dev/null 2>&1; then
+        effective_url=$(
+            wget -S --spider "https://github.com/${REPO}/releases/latest" 2>&1 |
+                awk 'tolower($1) == "location:" { loc = $2 } END { sub(/\r$/, "", loc); print loc }'
+        ) || return 1
+        [[ -n "$effective_url" ]] || return 1
+    else
+        return 1
+    fi
+    version="${effective_url##*/}"
+
+    if is_release_version "$version"; then
+        normalize_version "$version"
+        return 0
+    fi
+
+    return 1
+}
+
+# Fetch latest version without spending unauthenticated GitHub API quota.
 fetch_latest_version() {
     local response version
+
+    if version=$(fetch_latest_version_from_redirect); then
+        echo "$version"
+        return 0
+    fi
 
     if command -v curl >/dev/null 2>&1; then
         response=$(curl -sS "https://api.github.com/repos/${REPO}/releases/latest" 2>/dev/null) || {
@@ -130,7 +183,8 @@ fetch_latest_version() {
         die "Neither curl nor wget found. Please install one of them."
     fi
 
-    version=$(echo "$response" | grep -o '"tag_name": "[^"]*"' | head -1 | cut -d'"' -f4)
+    version=$(echo "$response" | grep -o '"tag_name": *"[^"]*"' | head -1 | cut -d'"' -f4)
+    [[ "$version" =~ ^v?[0-9] ]] || version=""
 
     if [[ -z "$version" ]]; then
         die "Could not determine latest version. The response was: $response"
@@ -142,26 +196,59 @@ fetch_latest_version() {
 # Download with progress
 download() {
     local url="$1" dest="$2"
+    local max_attempts="${MS_INSTALL_DOWNLOAD_ATTEMPTS:-3}"
+    local attempt=1
+    local status=0
+    local delay=0
 
     log "Downloading from $url..."
 
+    case "$max_attempts" in
+        ''|*[!0-9]*) max_attempts=3 ;;
+        0) max_attempts=1 ;;
+    esac
+
     if command -v curl >/dev/null 2>&1; then
-        curl -fsSL "$url" -o "$dest" || {
-            die "Download failed: $url"
-        }
+        while [[ $attempt -le $max_attempts ]]; do
+            if curl -fsSL "$url" -o "$dest"; then
+                return 0
+            else
+                status=$?
+            fi
+            if [[ $attempt -lt $max_attempts ]]; then
+                delay=$((attempt * 2))
+                warn "Download failed (attempt ${attempt}/${max_attempts}); retrying in ${delay}s"
+                sleep "$delay"
+            fi
+            attempt=$((attempt + 1))
+        done
     elif command -v wget >/dev/null 2>&1; then
-        wget -q "$url" -O "$dest" || {
-            die "Download failed: $url"
-        }
+        while [[ $attempt -le $max_attempts ]]; do
+            if wget -q "$url" -O "$dest"; then
+                return 0
+            else
+                status=$?
+            fi
+            if [[ $attempt -lt $max_attempts ]]; then
+                delay=$((attempt * 2))
+                warn "Download failed (attempt ${attempt}/${max_attempts}); retrying in ${delay}s"
+                sleep "$delay"
+            fi
+            attempt=$((attempt + 1))
+        done
     else
-        die "Neither curl nor wget found"
+        err "Neither curl nor wget found"
+        return 1
     fi
+
+    err "Download failed after ${max_attempts} attempt(s): $url"
+    return "$status"
 }
 
 # Verify checksum
 verify_checksum() {
-    local binary="$1" checksums="$2"
-    local expected actual binary_name
+    local artifact="$1" checksums="$2"
+    local expected actual artifact_name
 
     if [[ "${VERIFY:-true}" != "true" ]]; then
         warn "Checksum verification skipped (--no-verify)"
@@ -169,26 +256,32 @@ verify_checksum() {
     fi
 
     if [[ ! -f "$checksums" ]]; then
-        warn "Checksums file not found, skipping verification"
-        return 0
+        die "Checksums file not found: $checksums"
     fi
 
-    binary_name=$(basename "$binary")
-    expected=$(grep -E "\s${binary_name}$" "$checksums" 2>/dev/null | awk '{print $1}' || true)
+    artifact_name=$(basename "$artifact")
+    expected=$(awk -v name="$artifact_name" '
+        {
+            filename = $NF
+            sub(/\r$/, "", filename)
+            if (filename == name) {
+                print $1
+                exit
+            }
+        }
+    ' "$checksums")
 
     if [[ -z "$expected" ]]; then
-        warn "No checksum found for $binary_name, skipping verification"
-        return 0
+        die "No checksum found for $artifact_name in $checksums"
     fi
 
     # Use sha256sum on Linux, shasum on macOS
     if command -v sha256sum >/dev/null 2>&1; then
-        actual=$(sha256sum "$binary" | awk '{print $1}')
+        actual=$(sha256sum "$artifact" | awk '{print $1}')
     elif command -v shasum >/dev/null 2>&1; then
-        actual=$(shasum -a 256 "$binary" | awk '{print $1}')
+        actual=$(shasum -a 256 "$artifact" | awk '{print $1}')
     else
-        warn "No SHA256 tool found, skipping verification"
-        return 0
+        die "No SHA256 tool found. Install sha256sum or shasum, or rerun with --no-verify."
     fi
 
     if [[ "$expected" != "$actual" ]]; then
@@ -208,10 +301,12 @@ parse_args() {
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --install-dir)
+                require_option_value "--install-dir" "${2:-}"
                 INSTALL_DIR="$2"
                 shift 2
                 ;;
             --version)
+                require_option_value "--version" "${2:-}"
                 VERSION="$2"
                 shift 2
                 ;;
@@ -250,10 +345,10 @@ main() {
         log "Fetching latest version..."
         VERSION=$(fetch_latest_version)
     fi
+    VERSION=$(normalize_version "$VERSION")
     log "Installing version: ${GREEN}$VERSION${NC}"
 
-    # Create temp directory
-    local temp_dir
+    # Create temp directory (global: the EXIT trap runs after main returns)
     temp_dir=$(mktemp -d)
     trap 'rm -rf "${temp_dir:-}"' EXIT
 
@@ -266,13 +361,18 @@ main() {
     local checksums_url="${base_url}/SHA256SUMS.txt"
 
     # Download archive
-    download "$archive_url" "${temp_dir}/${archive_name}"
-
-    # Download checksums (optional)
-    download "$checksums_url" "${temp_dir}/SHA256SUMS.txt" 2>/dev/null || {
-        warn "Could not download checksums file"
-        touch "${temp_dir}/SHA256SUMS.txt"
+    download "$archive_url" "${temp_dir}/${archive_name}" || {
+        die "Download failed: $archive_url"
     }
+
+    if [[ "$VERIFY" == "true" ]]; then
+        download "$checksums_url" "${temp_dir}/SHA256SUMS.txt" || {
+            die "Could not download checksums file: $checksums_url"
+        }
+        verify_checksum "${temp_dir}/${archive_name}" "${temp_dir}/SHA256SUMS.txt"
+    else
+        warn "Checksum verification skipped (--no-verify)"
+    fi
 
     # Extract
     log "Extracting..."
@@ -282,17 +382,14 @@ main() {
 
     # Find the binary (might be at root or in a subdirectory)
     local binary_path
-    binary_path=$(find "$temp_dir" -name "$BINARY_NAME" -type f -executable 2>/dev/null | head -1)
+    binary_path=$(find "$temp_dir" -name "$BINARY_NAME" -type f -perm -u+x 2>/dev/null | head -1 || true)
     if [[ -z "$binary_path" ]]; then
-        binary_path=$(find "$temp_dir" -name "$BINARY_NAME" -type f 2>/dev/null | head -1)
+        binary_path=$(find "$temp_dir" -name "$BINARY_NAME" -type f 2>/dev/null | head -1 || true)
     fi
 
     if [[ -z "$binary_path" ]]; then
         die "Could not find $BINARY_NAME in archive"
     fi
-
-    # Verify checksum
-    verify_checksum "$binary_path" "${temp_dir}/SHA256SUMS.txt"
 
     # Install
     mkdir -p "$INSTALL_DIR"
@@ -345,5 +442,12 @@ main() {
         warn "Binary installed but failed to run. Please check the logs."
     fi
 }
+
+if [[ "${1:-}" == "--source-only" ]]; then
+    if (return 0 2>/dev/null); then
+        return 0
+    fi
+    exit 0
+fi
 
 main "$@"

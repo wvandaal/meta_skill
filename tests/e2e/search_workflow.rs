@@ -61,14 +61,14 @@ fn setup_search_fixture(scenario: &str) -> Result<E2EFixture> {
         "--robot",
         "config",
         "skill_paths.global",
-        r#"[\"./global_skills\"]"#,
+        r#"["./global_skills"]"#,
     ]);
     fixture.assert_success(&output, "config skill_paths.global");
     let output = fixture.run_ms(&[
         "--robot",
         "config",
         "skill_paths.local",
-        r#"[\"./local_skills\"]"#,
+        r#"["./local_skills"]"#,
     ]);
     fixture.assert_success(&output, "config skill_paths.local");
 
@@ -277,6 +277,156 @@ fn test_search_caching() -> Result<()> {
     Ok(())
 }
 
+// ==================== Relevance-ranking scenarios (issue #144) ====================
+//
+// These skills reproduce the corpus shape from issue #144: several skills that
+// merely *mention* a term (and sort alphabetically before the on-topic skill)
+// versus one skill that is actually *about* the term. The pre-#144 substring
+// scan ordered results by `quality_score DESC, id ASC`, so the alphabetical
+// decoys always won; real BM25 must rank the on-topic skill first.
+
+const SKILL_DECOY_A: &str = r#"---
+name: Aardvark CI Migration
+description: Migrating CI runners between clouds
+tags: [ci, migration]
+---
+
+# Aardvark CI Migration
+
+Guide for migrating CI runner fleets. One step deploys the runner chart with
+helm before switching traffic over to the new cloud.
+"#;
+
+const SKILL_DECOY_B: &str = r#"---
+name: Abacus Production Readiness
+description: Production readiness review checklist
+tags: [production, checklist]
+---
+
+# Abacus Production Readiness
+
+Checklist for production readiness reviews. Confirm the service chart installs
+cleanly with helm as part of the final sign-off pass.
+"#;
+
+const SKILL_HELM: &str = r#"---
+name: Helm Validation
+description: Validate helm charts before deploying to Kubernetes
+tags: [helm, kubernetes, charts]
+---
+
+# Helm Validation
+
+How to validate helm charts. Run helm lint on every chart, then helm template
+to render manifests, and helm upgrade --dry-run against the target cluster.
+
+## Notes
+
+Helm chart validation catches schema errors before deploy.
+"#;
+
+const SKILL_SECRETS: &str = r#"---
+name: Secrets Rotation
+description: Rotate secrets stored in vault on a schedule
+tags: [secrets, vault, security]
+---
+
+# Secrets Rotation
+
+How to rotate secrets kept in vault. Rotate database credentials monthly and
+API tokens weekly; vault leases enforce the rotation window.
+"#;
+
+fn setup_relevance_fixture(scenario: &str) -> Result<E2EFixture> {
+    let mut fixture = E2EFixture::new(scenario);
+
+    fixture.log_step("Initialize ms");
+    let output = fixture.init();
+    fixture.assert_success(&output, "init");
+
+    fixture.log_step("Create relevance corpus (alphabetical decoys + on-topic skills)");
+    fixture.create_skill_in_layer("aardvark-ci-migration", SKILL_DECOY_A, "project")?;
+    fixture.create_skill_in_layer("abacus-production-readiness", SKILL_DECOY_B, "project")?;
+    fixture.create_skill_in_layer("helm-validation", SKILL_HELM, "project")?;
+    fixture.create_skill_in_layer("secrets-rotation", SKILL_SECRETS, "project")?;
+
+    fixture.log_step("Index skills");
+    let output = fixture.run_ms(&["--robot", "index"]);
+    fixture.assert_success(&output, "index");
+
+    fixture.log_step("Seed embeddings for hybrid search");
+    seed_embeddings(&fixture)?;
+
+    Ok(fixture)
+}
+
+/// Issue #144: a query term that several skills merely mention must rank the
+/// skill that is actually *about* the term first — not whichever id sorts
+/// alphabetically earliest.
+#[test]
+fn test_search_relevance_beats_alphabetical_order() -> Result<()> {
+    let mut fixture = setup_relevance_fixture("search_relevance_alpha")?;
+
+    for search_type in ["bm25", "hybrid"] {
+        fixture.log_step(&format!("Relevance search ({search_type})"));
+        let output = fixture.run_ms(&["--robot", "search", "helm", "--search-type", search_type]);
+        fixture.assert_success(&output, "search helm");
+
+        let json = output.json();
+        let results = json["results"].as_array().expect("results array");
+        assert!(
+            !results.is_empty(),
+            "{search_type}: 'helm' should return results"
+        );
+        let top_id = results[0]["id"].as_str().unwrap_or_default();
+        assert_eq!(
+            top_id,
+            "helm-validation",
+            "{search_type}: the skill about helm must outrank alphabetical decoys \
+             that merely mention it (issue #144); got order {:?}",
+            results
+                .iter()
+                .map(|r| r["id"].as_str().unwrap_or_default())
+                .collect::<Vec<_>>()
+        );
+    }
+
+    Ok(())
+}
+
+/// Issue #144: multi-word queries must not silently AND away to zero results.
+/// "rotate secrets infisical vault" matched nothing under the substring scan
+/// because no skill contains the literal token "infisical"; BM25 treats terms
+/// as a disjunction and still surfaces the secrets/vault skill.
+#[test]
+fn test_search_multiword_query_partial_match() -> Result<()> {
+    let mut fixture = setup_relevance_fixture("search_relevance_multiword")?;
+
+    fixture.log_step("Multi-word query with one unmatched token");
+    let output = fixture.run_ms(&[
+        "--robot",
+        "search",
+        "rotate secrets infisical vault",
+        "--search-type",
+        "bm25",
+    ]);
+    fixture.assert_success(&output, "search multiword");
+
+    let json = output.json();
+    let results = json["results"].as_array().expect("results array");
+    assert!(
+        !results.is_empty(),
+        "multi-word query must not AND away to zero results (issue #144)"
+    );
+    let top_id = results[0]["id"].as_str().unwrap_or_default();
+    assert_eq!(
+        top_id, "secrets-rotation",
+        "the secrets/vault skill should top a rotate-secrets-vault query"
+    );
+
+    Ok(())
+}
+
 #[test]
 fn test_search_no_results() -> Result<()> {
     let mut fixture = setup_search_fixture("search_no_results")?;
@@ -298,5 +448,211 @@ fn test_search_no_results() -> Result<()> {
         "Search with no results should return empty list"
     );
 
+    Ok(())
+}
+
+#[test]
+fn exact_alias_lookup_tracks_registry_and_respects_filters() -> Result<()> {
+    let mut fixture = setup_search_fixture("search_live_alias")?;
+    let alias = "opaque-lookup-key";
+    let added = fixture.run_ms(&["--robot", "alias", "add", alias, "--target", "alpha-search"]);
+    fixture.assert_success(&added, "add alias");
+
+    for mode in ["bm25", "hybrid", "semantic"] {
+        let output = fixture.run_ms(&[
+            "--robot",
+            "search",
+            alias,
+            "--search-type",
+            mode,
+            "--explain",
+        ]);
+        fixture.assert_success(&output, "lookup alias");
+        let json = output.json();
+        assert_eq!(json["search_type"], "exact_alias");
+        assert_eq!(json["count"], 1);
+        assert_eq!(json["results"][0]["id"], "alpha-search");
+    }
+
+    let filtered = fixture.run_ms(&["--robot", "search", alias, "--tags", "beta"]);
+    fixture.assert_success(&filtered, "filter alias");
+    assert_eq!(filtered.json()["count"], 0);
+
+    let removed = fixture.run_ms(&["--robot", "alias", "remove", alias]);
+    fixture.assert_success(&removed, "remove alias");
+    let missing = fixture.run_ms(&["--robot", "search", alias, "--search-type", "bm25"]);
+    fixture.assert_success(&missing, "search removed alias");
+    assert_eq!(missing.json()["count"], 0);
+    Ok(())
+}
+
+#[test]
+fn hybrid_search_applies_context_before_truncating() -> Result<()> {
+    let mut fixture = setup_search_fixture("search_context_before_limit")?;
+    // Keep lexical ranks distinct and close enough that a recent load changes
+    // the winner. The relative BM25 order itself is deliberately unconstrained.
+    let configured = fixture.run_ms(&["--robot", "config", "search.semantic_weight", "0.0"]);
+    fixture.assert_success(&configured, "select lexical RRF scores");
+    let initial = fixture.run_ms(&[
+        "--robot",
+        "search",
+        "commonterm",
+        "--limit",
+        "3",
+        "--explain",
+    ]);
+    fixture.assert_success(&initial, "initial ranking");
+    let initial = initial.json();
+    let promoted = initial["results"][1]["id"]
+        .as_str()
+        .expect("second hit")
+        .to_owned();
+
+    let loaded = fixture.run_ms(&["--robot", "load", &promoted]);
+    fixture.assert_success(&loaded, "record recent load");
+    let limited = fixture.run_ms(&[
+        "--robot",
+        "search",
+        "commonterm",
+        "--limit",
+        "1",
+        "--explain",
+    ]);
+    fixture.assert_success(&limited, "contextual top hit");
+    let json = limited.json();
+    assert_eq!(json["results"][0]["id"], promoted);
+    let why = &json["results"][0]["explanation"];
+    let boost = why["context_boost"].as_f64().expect("context boost");
+    let base = why["bm25_rrf_contribution"]
+        .as_f64()
+        .expect("lexical contribution");
+    let score = json["results"][0]["score"].as_f64().expect("final score");
+    assert!(boost > 0.0 && (score - base - boost).abs() < 1e-6);
+    Ok(())
+}
+
+#[test]
+fn embedding_outage_preserves_lexical_search_and_recovers_on_retry() -> Result<()> {
+    use httpmock::prelude::*;
+
+    const KEY_ENV: &str = "MS_SEARCH_EMBEDDING_TEST_KEY";
+    let env = [(KEY_ENV, "not-a-real-key"), ("NO_PROXY", "127.0.0.1")];
+    let mut fixture = setup_search_fixture("search_embedding_outage")?;
+    let server = MockServer::start();
+    let mut available = server.mock(|when, then| {
+        when.method(POST).path("/embeddings");
+        then.status(200).json_body(serde_json::json!({
+            "data": [{"embedding": [1, 0]}],
+        }));
+    });
+
+    let mut config: toml::Table = std::fs::read_to_string(&fixture.config_path)?
+        .parse()
+        .expect("fixture configuration");
+    let search = config["search"]
+        .as_table_mut()
+        .expect("search configuration");
+    search.insert("embedding_backend".to_string(), "api".into());
+    search.insert("embedding_dims".to_string(), 2_i64.into());
+    search.insert("api_endpoint".to_string(), server.url("/embeddings").into());
+    search.insert("api_model".to_string(), "test-model".into());
+    search.insert("api_key_env".to_string(), KEY_ENV.into());
+    std::fs::write(&fixture.config_path, config.to_string())?;
+    let indexed = fixture.run_ms_with_env(&["--robot", "index"], &env);
+    fixture.assert_success(&indexed, "index with available embedding service");
+    assert_eq!(indexed.json()["embeddings"]["written"], 3);
+
+    fixture.log_step("Re-index repairs a zero vector even when its metadata says current");
+    {
+        let db = Database::open(fixture.ms_root.join("ms.db"))?;
+        let mut broken = db
+            .get_embedding("alpha-search")?
+            .expect("initial embedding");
+        broken.embedding = vec![0.0; broken.dims];
+        db.upsert_embedding(&broken)?;
+    }
+    let repaired = fixture.run_ms_with_env(&["--robot", "index"], &env);
+    fixture.assert_success(&repaired, "repair invalid stored embedding");
+    assert_eq!(repaired.json()["embeddings"]["written"], 1);
+    available.delete();
+
+    fixture.log_step("Provider outage is an error for operations requiring vectors");
+    let mut unavailable = server.mock(|when, then| {
+        when.method(POST).path("/embeddings");
+        then.status(503).body("private provider diagnostics");
+    });
+    for args in [
+        vec![
+            "--robot",
+            "search",
+            "zebradrive",
+            "--search-type",
+            "semantic",
+        ],
+        vec!["--robot", "embed", "zebradrive"],
+        vec!["--robot", "dedup", "scan"],
+    ] {
+        let output = fixture.run_ms_with_env(&args, &env);
+        assert!(
+            !output.success,
+            "{args:?} must not report fabricated success"
+        );
+        let json = output.json();
+        assert_eq!(json["status"], "error");
+        let message = json["message"].as_str().expect("error message");
+        assert!(message.contains("Embedding failed") && message.contains("503"));
+        assert!(!message.contains("private provider diagnostics"));
+    }
+
+    fixture.log_step("Hybrid mode still returns lexical matches during the outage");
+    let fallback = fixture.run_ms_with_env(&["--robot", "search", "zebradrive", "--explain"], &env);
+    fixture.assert_success(&fallback, "hybrid lexical fallback");
+    let fallback = fallback.json();
+    assert_eq!(fallback["search_type"], "bm25");
+    assert_eq!(fallback["results"][0]["id"], "alpha-search");
+
+    fixture.log_step("Index keeps updated text searchable and retires its obsolete vector");
+    fixture.create_skill_in_layer(
+        "alpha-search",
+        &format!("{SKILL_ALPHA}\nFresh outagecanary instructions.\n"),
+        "project",
+    )?;
+    let indexed = fixture.run_ms_with_env(&["--robot", "index"], &env);
+    fixture.assert_success(&indexed, "lexical indexing during embedding outage");
+    assert_eq!(indexed.json()["embeddings"]["written"], 0);
+    {
+        let db = Database::open(fixture.ms_root.join("ms.db"))?;
+        assert!(db.get_embedding("alpha-search")?.is_none());
+    }
+    let refreshed = fixture.run_ms_with_env(
+        &["--robot", "search", "outagecanary", "--search-type", "bm25"],
+        &env,
+    );
+    fixture.assert_success(&refreshed, "updated lexical content");
+    assert_eq!(refreshed.json()["results"][0]["id"], "alpha-search");
+
+    fixture.log_step("An unchanged re-index backfills vectors after the service recovers");
+    unavailable.delete();
+    let _recovered = server.mock(|when, then| {
+        when.method(POST).path("/embeddings");
+        then.status(200).json_body(serde_json::json!({
+            "data": [{"embedding": [1, 0]}],
+        }));
+    });
+    let indexed = fixture.run_ms_with_env(&["--robot", "index"], &env);
+    fixture.assert_success(&indexed, "retry after embedding service recovery");
+    assert_eq!(indexed.json()["embeddings"]["written"], 1);
+    let semantic = fixture.run_ms_with_env(
+        &[
+            "--robot",
+            "search",
+            "outagecanary",
+            "--search-type",
+            "semantic",
+        ],
+        &env,
+    );
+    fixture.assert_success(&semantic, "semantic search after recovery");
+    assert!(!semantic.json()["results"].as_array().unwrap().is_empty());
     Ok(())
 }

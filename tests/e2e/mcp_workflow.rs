@@ -11,6 +11,7 @@ use super::fixture::E2EFixture;
 use ms::error::Result;
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
+use std::net::{SocketAddr, TcpStream};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -246,6 +247,7 @@ impl McpClient {
     }
 
     /// Shutdown the server
+    #[allow(dead_code)]
     fn shutdown(&mut self) -> Result<McpResponse> {
         self.request("shutdown", json!({}))
     }
@@ -260,6 +262,117 @@ impl McpClient {
 impl Drop for McpClient {
     fn drop(&mut self) {
         self.kill();
+    }
+}
+
+/// TCP fixtures bind an OS-assigned port and read the actual address from the
+/// server's debug stream, avoiding a reserve-port/drop/rebind race in CI.
+struct TcpMcpServer {
+    child: Child,
+    address: SocketAddr,
+}
+
+impl TcpMcpServer {
+    fn spawn(fixture: &E2EFixture) -> Result<Self> {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_ms"))
+            .args(["mcp", "serve", "--tcp-port", "0", "--debug"])
+            .env("HOME", &fixture.root)
+            .env("MS_ROOT", &fixture.ms_root)
+            .env("MS_CONFIG", &fixture.config_path)
+            .env("MS_PLAIN_OUTPUT", "1")
+            .current_dir(&fixture.root)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let stderr = child.stderr.take().expect("TCP server stderr");
+        let (ready, address) = std::sync::mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            for line in BufReader::new(stderr)
+                .lines()
+                .map_while(std::result::Result::ok)
+            {
+                if let Some(address) = line.strip_prefix("[ms-mcp] TCP transport listening on ") {
+                    let _ = ready.send(address.parse::<SocketAddr>());
+                }
+                // Keep draining stderr after startup so debug output cannot
+                // fill the child's pipe and interfere with transport tests.
+            }
+        });
+        match address.recv_timeout(Duration::from_secs(20)) {
+            Ok(Ok(address)) => Ok(Self { child, address }),
+            result => {
+                let _ = child.kill();
+                let _ = child.wait();
+                Err(ms::error::MsError::Timeout(format!(
+                    "MCP TCP server did not report its address: {result:?}"
+                )))
+            }
+        }
+    }
+
+    fn connect(&self) -> Result<TcpMcpClient> {
+        let stream = TcpStream::connect_timeout(&self.address, Duration::from_secs(5))?;
+        stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+        stream.set_write_timeout(Some(Duration::from_secs(10)))?;
+        Ok(TcpMcpClient {
+            stream: BufReader::new(stream),
+            request_id: 0,
+        })
+    }
+}
+
+impl Drop for TcpMcpServer {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+struct TcpMcpClient {
+    stream: BufReader<TcpStream>,
+    request_id: u64,
+}
+
+impl TcpMcpClient {
+    fn send(&mut self, value: &Value) -> Result<()> {
+        writeln!(self.stream.get_mut(), "{value}")?;
+        self.stream.get_mut().flush()?;
+        Ok(())
+    }
+
+    fn read_response(&mut self) -> Result<McpResponse> {
+        let mut raw = String::new();
+        if self.stream.read_line(&mut raw)? == 0 {
+            return Err(ms::error::MsError::Io(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "MCP TCP server closed connection",
+            )));
+        }
+        let json = serde_json::from_str(&raw)?;
+        Ok(McpResponse {
+            raw,
+            json,
+            request_id: self.request_id,
+        })
+    }
+
+    fn request(&mut self, method: &str, params: Value) -> Result<McpResponse> {
+        self.request_id += 1;
+        self.send(&json!({
+            "jsonrpc": "2.0",
+            "id": self.request_id,
+            "method": method,
+            "params": params,
+        }))?;
+        let response = self.read_response()?;
+        assert_eq!(response.json["id"], self.request_id);
+        assert!(!response.contains_ansi(), "{}", response.raw);
+        Ok(response)
+    }
+
+    fn call_tool(&mut self, name: &str, arguments: Value) -> Result<McpResponse> {
+        self.request("tools/call", json!({"name": name, "arguments": arguments}))
     }
 }
 
@@ -331,6 +444,15 @@ fn setup_mcp_fixture(scenario: &str) -> Result<E2EFixture> {
     let output = fixture.init();
     fixture.assert_success(&output, "init");
 
+    fixture.log_step("Configure global skill path");
+    let output = fixture.run_ms(&[
+        "--robot",
+        "config",
+        "skill_paths.global",
+        r#"["./global_skills"]"#,
+    ]);
+    fixture.assert_success(&output, "config skill_paths.global");
+
     fixture.log_step("Create test skills");
     fixture.create_skill_in_layer("rust-error-handling", SKILL_RUST_ERROR, "project")?;
     fixture.create_skill_in_layer("rust-testing", SKILL_RUST_TESTING, "project")?;
@@ -348,6 +470,269 @@ fn setup_mcp_fixture(scenario: &str) -> Result<E2EFixture> {
 // ============================================================================
 // Tests
 // ============================================================================
+
+#[test]
+fn test_mcp_tcp_idle_client_does_not_block_shared_index_and_search() -> Result<()> {
+    let fixture = setup_mcp_fixture("mcp_tcp_concurrent_clients")?;
+    let server = TcpMcpServer::spawn(&fixture)?;
+    let mut first = server.connect()?;
+    assert!(first.request("initialize", json!({}))?.is_success());
+
+    // Keep the first session connected and idle. The old accept/read loop
+    // could never answer this second client until the first disconnected.
+    let mut second = server.connect()?;
+    assert!(second.request("ping", json!({}))?.is_success());
+    fixture.create_skill_in_layer(
+        "tcp-shared-skill",
+        "---\nid: tcp-shared-skill\nname: Shared TCP Skill\ndescription: Verify the tcpnebula protocol\n---\n\n## Rules\n\n- Inspect the tcpnebula before changing it.\n",
+        "project",
+    )?;
+    let indexed = second.call_tool("index", json!({}))?;
+    assert!(!indexed.tool_is_error(), "{}", indexed.raw);
+    let index: Value = serde_json::from_str(indexed.tool_text().unwrap())?;
+    assert_eq!(index["status"], "ok");
+
+    // A different, already-connected agent must immediately observe the
+    // committed index through the same dispatcher and reopened reader.
+    let searched = first.call_tool("search", json!({"query": "tcpnebula"}))?;
+    assert!(!searched.tool_is_error(), "{}", searched.raw);
+    let search: Value = serde_json::from_str(searched.tool_text().unwrap())?;
+    assert_eq!(search["results"][0]["id"], "tcp-shared-skill");
+    let loaded = second.call_tool("load", json!({"skill": "tcp-shared-skill"}))?;
+    assert!(!loaded.tool_is_error(), "{}", loaded.raw);
+    let load: Value = serde_json::from_str(loaded.tool_text().unwrap())?;
+    assert!(load["content"].as_str().unwrap().contains("tcpnebula"));
+    assert!(first.request("ping", json!({}))?.is_success());
+    Ok(())
+}
+
+#[test]
+fn test_mcp_tcp_partial_requests_notifications_and_disconnects_are_isolated() -> Result<()> {
+    let fixture = setup_mcp_fixture("mcp_tcp_client_isolation")?;
+    let server = TcpMcpServer::spawn(&fixture)?;
+    let mut first = server.connect()?;
+    assert!(first.request("initialize", json!({}))?.is_success());
+    first.send(&json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/initialized",
+        "params": {},
+    }))?;
+    // A notification must produce no socket response and must release the
+    // worker to read the subsequent request with its own response ID.
+    assert!(first.request("ping", json!({}))?.is_success());
+
+    let mut partial = server.connect()?;
+    partial
+        .stream
+        .get_mut()
+        .write_all(b"{\"jsonrpc\":\"2.0\"")?;
+    partial.stream.get_mut().flush()?;
+    assert!(first.request("ping", json!({}))?.is_success());
+
+    let mut malformed = server.connect()?;
+    malformed.stream.get_mut().write_all(b"not-json\n")?;
+    malformed.stream.get_mut().flush()?;
+    assert_eq!(malformed.read_response()?.error_code(), Some(-32700));
+    assert!(malformed.request("ping", json!({}))?.is_success());
+
+    drop(partial);
+    drop(malformed);
+    assert!(first.request("ping", json!({}))?.is_success());
+    let mut replacement = server.connect()?;
+    assert!(replacement.request("ping", json!({}))?.is_success());
+    Ok(())
+}
+
+#[test]
+fn test_mcp_stdio_notifications_execute_once_without_responses() -> Result<()> {
+    let fixture = setup_mcp_fixture("mcp_stdio_notification_dispatch")?;
+    let mut client = McpClient::spawn(&fixture, false)?;
+    client.initialize()?;
+
+    for method in [
+        "ping",
+        "tools/list",
+        "resources/list",
+        "unknown/notification",
+    ] {
+        client.notify(method, json!({}))?;
+        let response = client.request("ping", json!({}))?;
+        assert_eq!(response.json["id"], response.request_id, "{}", response.raw);
+    }
+    client.notify("tools/call", json!({"name": "missing-tool"}))?;
+    client.notify(
+        "tools/call",
+        json!({
+            "name": "feedback",
+            "arguments": {"skill_id": "rust-error-handling", "helpful": true},
+        }),
+    )?;
+    let response = client.request("ping", json!({}))?;
+    assert_eq!(response.json["id"], response.request_id, "{}", response.raw);
+
+    let db = ms::storage::Database::open_readonly(fixture.ms_root.join("ms.db"))?;
+    let records = db.list_skill_feedback(Some("rust-error-handling"), 10, 0)?;
+    assert_eq!(records.len(), 1, "notification must execute exactly once");
+    assert_eq!(records[0].feedback_type, "positive");
+    assert_eq!(
+        records[0].rating, None,
+        "boolean feedback is not a star rating"
+    );
+    Ok(())
+}
+
+#[test]
+fn test_mcp_tcp_notifications_and_null_request_ids() -> Result<()> {
+    let fixture = setup_mcp_fixture("mcp_tcp_notification_dispatch")?;
+    let server = TcpMcpServer::spawn(&fixture)?;
+    let mut client = server.connect()?;
+
+    for method in [
+        "ping",
+        "tools/list",
+        "resources/list",
+        "unknown/notification",
+    ] {
+        client.send(&json!({"jsonrpc": "2.0", "method": method}))?;
+        assert!(client.request("ping", json!({}))?.is_success());
+    }
+    client.send(&json!({
+        "jsonrpc": "2.0",
+        "method": "tools/call",
+        "params": {"name": "missing-tool"},
+    }))?;
+    client.send(&json!({
+        "jsonrpc": "2.0",
+        "method": "tools/call",
+        "params": {
+            "name": "feedback",
+            "arguments": {"skill_id": "rust-error-handling", "helpful": false},
+        },
+    }))?;
+    assert!(client.request("ping", json!({}))?.is_success());
+    let db = ms::storage::Database::open_readonly(fixture.ms_root.join("ms.db"))?;
+    let records = db.list_skill_feedback(Some("rust-error-handling"), 10, 0)?;
+    assert_eq!(records.len(), 1, "notification must execute exactly once");
+    assert_eq!(records[0].feedback_type, "negative");
+    assert_eq!(
+        records[0].rating, None,
+        "boolean feedback is not a star rating"
+    );
+
+    client.send(&json!({"jsonrpc": "2.0", "method": "ping", "id": null}))?;
+    let response = client.read_response()?;
+    assert!(response.is_success());
+    assert_eq!(response.json.get("id"), Some(&Value::Null));
+
+    for invalid in [
+        json!({"jsonrpc": "1.0", "method": "ping", "id": 3}),
+        json!({"jsonrpc": "2.0", "method": "ping", "id": false}),
+        json!({"jsonrpc": "2.0", "method": 5}),
+        json!({"jsonrpc": "2.0", "method": "ping", "params": false}),
+    ] {
+        client.send(&invalid)?;
+        let response = client.read_response()?;
+        assert_eq!(response.error_code(), Some(-32600));
+        assert_eq!(response.json.get("id"), Some(&Value::Null));
+    }
+    assert!(client.request("ping", json!({}))?.is_success());
+    Ok(())
+}
+
+/// A rebuild has a gap between moving the old store aside and publishing its
+/// replacement. Failed tool requests during that gap must not reach the old DB.
+#[cfg(unix)]
+fn verify_mcp_store_replacement(
+    fixture: &mut E2EFixture,
+    mut request: impl FnMut(&str, Value) -> Result<McpResponse>,
+) -> Result<()> {
+    let archived = fixture.root.join("archived-ms-store");
+    std::fs::rename(&fixture.ms_root, &archived)?;
+    let feedback = json!({
+        "name": "feedback",
+        "arguments": {"skill_id": "rust-error-handling", "helpful": true},
+    });
+    let missing = request("tools/call", feedback.clone())?;
+    assert_eq!(missing.error_code(), Some(-32603), "{}", missing.raw);
+    assert_eq!(missing.json["error"]["data"]["retryable"], true);
+    assert!(!fixture.ms_root.exists(), "must not fabricate a new store");
+    assert!(request("ping", json!({}))?.is_success());
+
+    // A database may appear before the other replacement components are ready.
+    let initialized = fixture.init();
+    fixture.assert_success(&initialized, "initialize incomplete replacement store");
+    let index = fixture.ms_root.join("index");
+    let unpublished_index = fixture.root.join("unpublished-index");
+    std::fs::rename(&index, &unpublished_index)?;
+    let missing_index = request("tools/call", feedback.clone())?;
+    assert_eq!(
+        missing_index.error_code(),
+        Some(-32603),
+        "{}",
+        missing_index.raw
+    );
+    assert!(
+        !index.exists(),
+        "must not initialize an empty replacement index"
+    );
+    std::fs::rename(&unpublished_index, &index)?;
+
+    // Existing but unreadable replacement files also keep the gate closed.
+    std::fs::rename(
+        fixture.ms_root.join("ms.db"),
+        fixture.ms_root.join("unpublished.ms.db"),
+    )?;
+    std::fs::write(fixture.ms_root.join("ms.db"), b"incomplete database")?;
+    let incomplete = request("tools/call", feedback.clone())?;
+    assert_eq!(incomplete.error_code(), Some(-32603), "{}", incomplete.raw);
+    assert_eq!(incomplete.json["error"]["data"]["retryable"], true);
+    let stale_read = request("tools/call", json!({"name": "list", "arguments": {}}))?;
+    assert_eq!(stale_read.error_code(), Some(-32603));
+
+    let archived_db = ms::storage::Database::open_readonly(archived.join("ms.db"))?;
+    assert_eq!(archived_db.count_skill_feedback("rust-error-handling")?, 0);
+
+    // Preserve the incomplete store, then publish a valid replacement using
+    // the real CLI while the same server process and connection remain alive.
+    std::fs::rename(&fixture.ms_root, fixture.root.join("incomplete-ms-store"))?;
+    let initialized = fixture.init();
+    fixture.assert_success(&initialized, "initialize replacement store");
+    let indexed = fixture.run_ms(&["--robot", "index"]);
+    fixture.assert_success(&indexed, "index replacement store");
+    let recovered = request("tools/call", feedback)?;
+    assert!(recovered.is_success(), "{}", recovered.raw);
+    assert!(!recovered.tool_is_error(), "{}", recovered.raw);
+    let recorded: Value = serde_json::from_str(recovered.tool_text().unwrap())?;
+    assert_eq!(recorded["recorded"], true);
+
+    let live_db = ms::storage::Database::open_readonly(fixture.ms_root.join("ms.db"))?;
+    assert_eq!(live_db.count_skill_feedback("rust-error-handling")?, 1);
+    assert_eq!(archived_db.count_skill_feedback("rust-error-handling")?, 0);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn test_mcp_stdio_blocks_orphaned_store_access_and_recovers() -> Result<()> {
+    let mut fixture = setup_mcp_fixture("mcp_stdio_store_recovery")?;
+    let mut client = McpClient::spawn(&fixture, false)?;
+    client.initialize()?;
+    verify_mcp_store_replacement(&mut fixture, |method, params| {
+        client.request(method, params)
+    })
+}
+
+#[cfg(unix)]
+#[test]
+fn test_mcp_tcp_blocks_orphaned_store_access_and_recovers() -> Result<()> {
+    let mut fixture = setup_mcp_fixture("mcp_tcp_store_recovery")?;
+    let server = TcpMcpServer::spawn(&fixture)?;
+    let mut client = server.connect()?;
+    assert!(client.request("initialize", json!({}))?.is_success());
+    verify_mcp_store_replacement(&mut fixture, |method, params| {
+        client.request(method, params)
+    })
+}
 
 #[test]
 fn test_mcp_server_startup() -> Result<()> {
@@ -531,6 +916,172 @@ fn test_mcp_search_tool() -> Result<()> {
 }
 
 #[test]
+fn test_mcp_search_matches_cli_ranking_and_filters_across_requests() -> Result<()> {
+    let mut fixture = setup_mcp_fixture("mcp_search_parity")?;
+    std::fs::write(
+        fixture.root.join("Cargo.toml"),
+        "[package]\nname = \"fixture\"\nversion = \"0.1.0\"",
+    )?;
+    let db = ms::storage::Database::open(fixture.ms_root.join("ms.db"))?;
+    db.update_skill_quality("rust-testing", 0.95)?;
+    db.update_skill_quality("rust-error-handling", 0.3)?;
+    db.update_skill_deprecation("rust-testing", true, Some("superseded"))?;
+    db.record_skill_usage("rust-testing", None, 1, None, None, None)?;
+    drop(db);
+
+    let cli = fixture.run_ms(&[
+        "--robot",
+        "search",
+        "rust",
+        "--layer",
+        "project",
+        "--tags",
+        "RUST",
+        "--min-quality",
+        "0.8",
+        "--include-deprecated",
+        "--limit",
+        "1",
+        "--explain",
+    ]);
+    fixture.assert_success(&cli, "CLI explained hybrid search");
+    let expected = cli.json();
+    assert_eq!(expected["results"][0]["id"], "rust-testing");
+    assert!(
+        expected["results"][0]["explanation"]["context_boost"]
+            .as_f64()
+            .unwrap()
+            > 0.0
+    );
+
+    let mut client = McpClient::spawn(&fixture, false)?;
+    client.initialize()?;
+    // A long-lived server must not reuse another layer's cached candidate set.
+    let other = client.call_tool(
+        "search",
+        json!({"query": "rust", "layer": "org", "limit": 1}),
+    )?;
+    assert!(!other.tool_is_error(), "{}", other.raw);
+    let args = json!({
+        "query": "rust", "limit": 1, "explain": true, "cwd": fixture.root,
+        "filters": {"layer": "project", "tags": ["RUST"], "min_quality": 0.8, "include_deprecated": true}
+    });
+    let response = client.call_tool("search", args.clone())?;
+    assert!(!response.tool_is_error(), "{}", response.raw);
+    let actual: Value = serde_json::from_str(response.tool_text().unwrap())?;
+    for field in ["results", "filter_audit", "search_context", "search_type"] {
+        assert_eq!(actual[field], expected[field], "{field}");
+    }
+
+    let mut exclude = args.clone();
+    exclude["include_deprecated"] = json!(false);
+    let response = client.call_tool("search", exclude)?;
+    assert!(!response.tool_is_error(), "{}", response.raw);
+    let filtered: Value = serde_json::from_str(response.tool_text().unwrap())?;
+    assert_eq!(filtered["count"], 0);
+
+    for mode in ["bm25", "semantic"] {
+        let mut request = args.clone();
+        request["search_type"] = json!(mode);
+        request["explain"] = json!(false);
+        request["snippets"] = json!(true);
+        let response = client.call_tool("search", request)?;
+        assert!(!response.tool_is_error(), "{}", response.raw);
+        let payload: Value = serde_json::from_str(response.tool_text().unwrap())?;
+        assert_eq!(payload["search_type"], mode);
+        assert_eq!(payload["results"][0]["id"], "rust-testing");
+        assert!(
+            payload["results"][0]["snippet"]
+                .as_str()
+                .unwrap()
+                .to_lowercase()
+                .contains("rust")
+        );
+    }
+    for invalid in [
+        json!({"query": "rust", "layer": "missing-layer"}),
+        json!({"query": "rust", "filters": {"min_quality": 2.0}}),
+        json!({"query": "rust", "limit": -1}),
+        json!({"query": "rust", "search_type": "typo"}),
+    ] {
+        assert!(client.call_tool("search", invalid)?.tool_is_error());
+    }
+    client.kill();
+    Ok(())
+}
+
+#[test]
+fn test_mcp_filtered_search_reaches_past_the_initial_candidate_window() -> Result<()> {
+    let fixture = setup_mcp_fixture("mcp_filtered_search_window")?;
+    let db = ms::storage::Database::open(fixture.ms_root.join("ms.db"))?;
+    let mut skill = db
+        .get_skill("rust-testing")?
+        .expect("indexed fixture skill");
+    skill.name = "Window needle".to_string();
+    db.with_transaction(|db| {
+        for index in 0..55 {
+            skill.id = format!("window-{index:02}");
+            db.upsert_skill(&skill)?;
+        }
+        skill.id = "zz-window-winner".to_string();
+        skill.metadata_json = r#"{"tags":["raretag"]}"#.to_string();
+        db.upsert_skill(&skill)
+    })?;
+    drop(db);
+    ms::search::SearchIndex::open(fixture.ms_root.join("index"))?.clear()?;
+
+    let mut client = McpClient::spawn(&fixture, false)?;
+    client.initialize()?;
+    let response = client.call_tool(
+        "search",
+        json!({
+            "query": "window needle", "limit": 1, "search_type": "bm25", "tags": ["raretag"]
+        }),
+    )?;
+    assert!(!response.tool_is_error(), "{}", response.raw);
+    let payload: Value = serde_json::from_str(response.tool_text().unwrap())?;
+    assert_eq!(payload["count"], 1);
+    assert_eq!(payload["results"][0]["id"], "zz-window-winner");
+    client.kill();
+    Ok(())
+}
+
+#[test]
+fn test_mcp_search_registry_when_text_index_is_empty() -> Result<()> {
+    let mut fixture = setup_mcp_fixture("mcp_registry_search")?;
+    let added = fixture.run_ms(&[
+        "--robot",
+        "alias",
+        "add",
+        "opaque-key",
+        "--target",
+        "rust-testing",
+    ]);
+    fixture.assert_success(&added, "add search alias");
+    ms::search::SearchIndex::open(fixture.ms_root.join("index"))?.clear()?;
+
+    let mut client = McpClient::spawn(&fixture, false)?;
+    client.initialize()?;
+    for (args, expected_id) in [
+        (json!({"query":"opaque-key"}), Some("rust-testing")),
+        (json!({"query":"opaque-key","layer":"org"}), None),
+        (json!({"query":"opaque-key","limit":0}), None),
+        (json!({"query":"asyncio","limit":1}), Some("python-async")),
+    ] {
+        let response = client.call_tool("search", args)?;
+        assert!(!response.tool_is_error(), "{}", response.raw);
+        let result: Value = serde_json::from_str(response.tool_text().expect("search output"))?;
+        assert_eq!(
+            result["count"].as_u64(),
+            Some(u64::from(expected_id.is_some()))
+        );
+        assert_eq!(result["results"][0]["id"].as_str(), expected_id);
+    }
+    client.kill();
+    Ok(())
+}
+
+#[test]
 fn test_mcp_load_tool() -> Result<()> {
     let mut fixture = setup_mcp_fixture("mcp_load_tool")?;
 
@@ -548,8 +1099,7 @@ fn test_mcp_load_tool() -> Result<()> {
     let response = client.call_tool(
         "load",
         json!({
-            "skill": "rust-error-handling",
-            "full": true
+            "skill": "rust-error-handling"
         }),
     )?;
 
@@ -570,16 +1120,424 @@ fn test_mcp_load_tool() -> Result<()> {
     let text = response.tool_text().expect("Should have tool text");
     println!("[MCP] Load result length: {} chars", text.len());
 
-    // Should contain skill content
+    // The default call must return instructions, not merely searchable metadata.
+    let loaded: Value = serde_json::from_str(text)?;
+    assert_eq!(loaded["skill_id"], "rust-error-handling");
+    assert_eq!(loaded["level"], "standard");
     assert!(
-        text.contains("Rust Error Handling") || text.contains("rust-error-handling"),
-        "Should contain skill name"
+        loaded["content"]
+            .as_str()
+            .unwrap()
+            .contains("Use `?` operator"),
+        "default load must include the skill's instructions"
+    );
+    assert!(loaded["token_estimate"].as_u64().unwrap() > 0);
+
+    client.kill();
+    Ok(())
+}
+
+#[test]
+fn test_mcp_load_meta_skill_content_and_budget() -> Result<()> {
+    let fixture = setup_mcp_fixture("mcp_load_meta_skill")?;
+    let meta_dir = fixture.ms_root.join("meta-skills");
+    std::fs::create_dir_all(&meta_dir)?;
+    std::fs::write(
+        meta_dir.join("rust-kit.toml"),
+        r#"
+[meta_skill]
+id = "rust-kit"
+name = "Rust Kit"
+description = "Error handling and tests for Rust work"
+recommended_context_tokens = 2000
+
+[[slices]]
+skill_id = "rust-error-handling"
+level = "deep"
+required = true
+
+[[slices]]
+skill_id = "rust-testing"
+level = "deep"
+required = true
+"#,
+    )?;
+
+    let mut client = McpClient::spawn(&fixture, false)?;
+    client.initialize()?;
+    let response = client.call_tool("load", json!({"skill": "rust-kit"}))?;
+    assert!(!response.tool_is_error(), "{}", response.raw);
+    let loaded: Value = serde_json::from_str(response.tool_text().unwrap())?;
+    assert_eq!(loaded["type"], "meta_skill");
+    assert_eq!(loaded["skill_id"], "rust-kit");
+    let content = loaded["content"].as_str().unwrap();
+    assert!(content.contains("Use `?` operator"));
+    assert!(content.contains("test_example"));
+    assert!(loaded["token_estimate"].as_u64().unwrap() <= 2000);
+    assert!(loaded["slices_included"].as_u64().unwrap() > 0);
+
+    let rejected = client.call_tool("load", json!({"skill": "rust-kit", "pack": 1}))?;
+    assert!(rejected.tool_is_error());
+    assert!(!rejected.tool_text().unwrap().contains("test_example"));
+    client.kill();
+    Ok(())
+}
+
+fn setup_mcp_scoped_source_fixture(scenario: &str) -> Result<E2EFixture> {
+    use ms::core::{BlockType, SkillBlock, SkillSection, SkillSpec};
+
+    let mut fixture = setup_mcp_fixture(scenario)?;
+    for directory in ["alpha", "beta"] {
+        let project = fixture.root.join(directory);
+        std::fs::create_dir_all(&project)?;
+        std::fs::write(project.join(format!("{directory}.flag")), "enabled")?;
+    }
+    std::fs::write(fixture.root.join("server.flag"), "enabled")?;
+
+    for (skill_id, marker) in [
+        ("scoped-prerequisite", "DEPENDENCY"),
+        ("scoped-source", "ROOT"),
+    ] {
+        let mut spec = SkillSpec::new(skill_id, skill_id);
+        spec.metadata.description = "Guidance for the requested working directory".to_string();
+        if skill_id == "scoped-source" {
+            spec.metadata.requires = vec!["scoped-prerequisite".to_string()];
+        }
+        spec.sections.push(SkillSection {
+            id: "rules".to_string(),
+            title: "Rules".to_string(),
+            blocks: ["alpha", "beta", "server"]
+                .into_iter()
+                .map(|context| SkillBlock {
+                    id: format!("{context}-guidance"),
+                    block_type: BlockType::Rule,
+                    content: format!(
+                        "::: if file:{context}.flag :::\n{marker}_{}_GUIDANCE\n::: endif :::",
+                        context.to_uppercase()
+                    ),
+                })
+                .collect(),
+        });
+        fixture.create_skill_in_layer(
+            skill_id,
+            &ms::core::spec_lens::compile_markdown(&spec),
+            "project",
+        )?;
+        std::fs::write(
+            fixture.skills_dirs["project"]
+                .join(skill_id)
+                .join("skill.spec.json"),
+            serde_json::to_string_pretty(&spec)?,
+        )?;
+    }
+    let indexed = fixture.run_ms(&["--robot", "index"]);
+    fixture.assert_success(&indexed, "index scoped source and prerequisite");
+    Ok(fixture)
+}
+
+#[test]
+fn test_mcp_load_uses_request_directory_for_sources_and_prerequisites() -> Result<()> {
+    let fixture = setup_mcp_scoped_source_fixture("mcp_load_request_context")?;
+    let mut client = McpClient::spawn(&fixture, false)?;
+    client.initialize()?;
+
+    for (directory, level) in [("alpha", "full"), ("beta", "overview")] {
+        let project = fixture.root.join(directory);
+        let response = client.call_tool(
+            "load",
+            json!({"skill": "scoped-source", "cwd": project, "level": level}),
+        )?;
+        assert!(!response.tool_is_error(), "{}", response.raw);
+        let payload: Value = serde_json::from_str(response.tool_text().unwrap())?;
+        assert_eq!(payload["cwd"], project.to_string_lossy().as_ref());
+        let marker = directory.to_uppercase();
+        let content = payload["content"].as_str().unwrap();
+        assert!(
+            content.contains(&format!("ROOT_{marker}_GUIDANCE")),
+            "{content}"
+        );
+        assert!(!content.contains("ROOT_SERVER_GUIDANCE"), "{content}");
+        let dependencies = payload["dependencies"].as_array().unwrap();
+        assert_eq!(dependencies.len(), 1, "{payload}");
+        assert_eq!(dependencies[0]["skill_id"], "scoped-prerequisite");
+        let prerequisite = dependencies[0]["content"].as_str().unwrap();
+        assert!(
+            prerequisite.contains(&format!("DEPENDENCY_{marker}_GUIDANCE")),
+            "{prerequisite}"
+        );
+        for other in ["ALPHA", "BETA", "SERVER"] {
+            if other != marker {
+                assert!(!content.contains(&format!("ROOT_{other}_GUIDANCE")));
+                assert!(!prerequisite.contains(&format!("DEPENDENCY_{other}_GUIDANCE")));
+            }
+        }
+    }
+
+    let response = client.call_tool(
+        "load",
+        json!({
+            "skill": "scoped-source",
+            "cwd": fixture.root.join("alpha"),
+            "pack": 2000,
+            "deps": "full"
+        }),
+    )?;
+    assert!(!response.tool_is_error(), "{}", response.raw);
+    let packed: Value = serde_json::from_str(response.tool_text().unwrap())?;
+    assert!(
+        packed["content"]
+            .as_str()
+            .unwrap()
+            .contains("ROOT_ALPHA_GUIDANCE")
     );
     assert!(
-        text.contains("Result<T, E>") || text.contains("error"),
-        "Should contain skill content"
+        packed["dependencies"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("DEPENDENCY_ALPHA_GUIDANCE")
+    );
+    assert!(packed["token_estimate"].as_u64().unwrap() <= 2000);
+
+    let response = client.call_tool("load", json!({"skill": "scoped-source", "level": "full"}))?;
+    assert!(!response.tool_is_error(), "{}", response.raw);
+    let default: Value = serde_json::from_str(response.tool_text().unwrap())?;
+    assert_eq!(default["cwd"], fixture.root.to_string_lossy().as_ref());
+    let content = default["content"].as_str().unwrap();
+    assert!(content.contains("ROOT_SERVER_GUIDANCE"));
+    assert!(!content.contains("ROOT_ALPHA_GUIDANCE"));
+    assert!(!content.contains("ROOT_BETA_GUIDANCE"));
+
+    for cwd in [
+        json!(""),
+        json!(42),
+        json!(fixture.root.join("missing-directory")),
+        json!(fixture.root.join("server.flag")),
+    ] {
+        let response = client.call_tool("load", json!({"skill": "scoped-source", "cwd": cwd}))?;
+        assert!(response.tool_is_error(), "{}", response.raw);
+    }
+    client.kill();
+    Ok(())
+}
+
+#[test]
+fn test_mcp_load_discovers_meta_skills_in_each_request_project() -> Result<()> {
+    use ms::meta_skills::{
+        MetaDisclosureLevel, MetaSkillDoc, MetaSkillHeader, MetaSkillSliceRef, PinStrategy,
+        SliceCondition,
+    };
+
+    let fixture = setup_mcp_scoped_source_fixture("mcp_load_project_meta")?;
+    for directory in ["alpha", "beta"] {
+        let definition = MetaSkillDoc {
+            meta_skill: MetaSkillHeader {
+                id: "project-kit".to_string(),
+                name: format!("{directory} kit"),
+                description: format!("Guidance for the {directory} project"),
+                pin_strategy: PinStrategy::LocalInstalled,
+                metadata: Default::default(),
+                min_context_tokens: 0,
+                recommended_context_tokens: 2000,
+            },
+            slices: vec![MetaSkillSliceRef {
+                skill_id: "scoped-source".to_string(),
+                slice_ids: vec![format!("{directory}-guidance")],
+                level: Some(MetaDisclosureLevel::Deep),
+                priority: 10,
+                required: true,
+                conditions: vec![SliceCondition::FileExists {
+                    value: format!("{directory}.flag"),
+                }],
+            }],
+        };
+        let meta_dir = fixture.root.join(directory).join(".ms/meta-skills");
+        std::fs::create_dir_all(&meta_dir)?;
+        std::fs::write(
+            meta_dir.join("project-kit.toml"),
+            toml::to_string_pretty(&definition).expect("serialize project meta-skill"),
+        )?;
+    }
+
+    let mut client = McpClient::spawn(&fixture, false)?;
+    client.initialize()?;
+    for directory in ["alpha", "beta"] {
+        let project = fixture.root.join(directory);
+        let response = client.call_tool(
+            "load",
+            json!({"skill": "project-kit", "cwd": project, "pack": 2000}),
+        )?;
+        assert!(!response.tool_is_error(), "{}", response.raw);
+        let payload: Value = serde_json::from_str(response.tool_text().unwrap())?;
+        assert_eq!(payload["type"], "meta_skill");
+        assert_eq!(payload["name"], format!("{directory} kit"));
+        assert_eq!(payload["cwd"], project.to_string_lossy().as_ref());
+        assert_eq!(payload["slices_included"], 2, "{payload}");
+        assert_eq!(
+            payload["source_skill_ids"],
+            json!(["scoped-prerequisite", "scoped-source"]),
+            "{payload}"
+        );
+        let content = payload["content"].as_str().unwrap();
+        let marker = directory.to_uppercase();
+        let prerequisite = content
+            .find(&format!("DEPENDENCY_{marker}_GUIDANCE"))
+            .expect("the request project's prerequisite must be disclosed");
+        let dependent = content
+            .find(&format!("ROOT_{marker}_GUIDANCE"))
+            .expect("the request project's source must be disclosed");
+        assert!(prerequisite < dependent, "{content}");
+        for other in ["ALPHA", "BETA", "SERVER"] {
+            if other != marker {
+                assert!(!content.contains(&format!("DEPENDENCY_{other}_GUIDANCE")));
+                assert!(!content.contains(&format!("ROOT_{other}_GUIDANCE")));
+            }
+        }
+        assert_eq!(
+            payload["token_estimate"].as_u64().unwrap(),
+            content.len().div_ceil(4) as u64
+        );
+        assert!(payload["token_estimate"].as_u64().unwrap() <= 2000);
+    }
+
+    // Project-local definitions must not leak into later requests without cwd.
+    let response = client.call_tool("load", json!({"skill": "project-kit"}))?;
+    assert!(response.tool_is_error(), "{}", response.raw);
+    client.kill();
+    Ok(())
+}
+
+#[test]
+fn test_mcp_complete_load_returns_archived_companion_contents() -> Result<()> {
+    let mut fixture = setup_mcp_fixture("mcp_complete_companions")?;
+    let package = fixture.skills_dirs["project"].join("rust-error-handling");
+    std::fs::create_dir_all(package.join("scripts/nested"))?;
+    std::fs::write(
+        package.join("scripts/nested/verify.sh"),
+        "echo MCP_COMPANION_PAYLOAD\n",
+    )?;
+    let indexed = fixture.run_ms(&["--robot", "index"]);
+    fixture.assert_success(&indexed, "index MCP companion package");
+    std::fs::rename(&package, fixture.root.join("moved-mcp-source"))?;
+
+    let mut client = McpClient::spawn(&fixture, false)?;
+    client.initialize()?;
+    let response = client.call_tool(
+        "load",
+        json!({"skill": "rust-error-handling", "level": "complete"}),
+    )?;
+    assert!(!response.tool_is_error());
+    let complete: Value = serde_json::from_str(response.tool_text().unwrap())?;
+    assert_eq!(complete["level"], "complete");
+    assert_eq!(complete["assets"][0]["path"], "scripts/nested/verify.sh");
+    assert_eq!(
+        complete["assets"][0]["content"],
+        "echo MCP_COMPANION_PAYLOAD\n"
+    );
+    assert_eq!(complete["scripts"][0]["language"], "bash");
+
+    let response = client.call_tool(
+        "load",
+        json!({"skill": "rust-error-handling", "level": "full"}),
+    )?;
+    assert!(!response.tool_is_error());
+    let full: Value = serde_json::from_str(response.tool_text().unwrap())?;
+    assert_eq!(full["assets"], json!([]));
+    assert!(
+        complete["token_estimate"].as_u64().unwrap() > full["token_estimate"].as_u64().unwrap()
+    );
+    client.kill();
+    Ok(())
+}
+
+#[test]
+fn test_mcp_load_respects_packing_failure_and_minimal_disclosure() -> Result<()> {
+    let fixture = setup_mcp_fixture("mcp_load_budget_and_minimal")?;
+    let mut client = McpClient::spawn(&fixture, false)?;
+    client.initialize()?;
+
+    let rejected = client.call_tool("load", json!({"skill": "rust-error-handling", "pack": 1}))?;
+    assert!(rejected.tool_is_error(), "an impossible pack must fail");
+    assert!(
+        !rejected
+            .tool_text()
+            .unwrap_or_default()
+            .contains("fn read_file"),
+        "a packing failure must not return the unrestricted skill body"
     );
 
+    let minimal = client.call_tool(
+        "load",
+        json!({"skill": "rust-error-handling", "level": "minimal"}),
+    )?;
+    assert!(!minimal.tool_is_error());
+    let payload: Value = serde_json::from_str(minimal.tool_text().unwrap())?;
+    assert_eq!(payload["content"], "");
+    assert_eq!(payload["level"], "minimal");
+
+    for invalid in [
+        json!({"skill": "rust-error-handling", "pack": -1}),
+        json!({"skill": "rust-error-handling", "pack": "100"}),
+        json!({"skill": "rust-error-handling", "level": "typo"}),
+        json!({"skill": "rust-error-handling", "full": "false"}),
+    ] {
+        let rejected = client.call_tool("load", invalid)?;
+        assert!(rejected.tool_is_error(), "{}", rejected.raw);
+        assert!(
+            !rejected.tool_text().unwrap().contains("fn read_file"),
+            "invalid disclosure arguments must not fall back to unrestricted content"
+        );
+    }
+    client.kill();
+    Ok(())
+}
+
+#[test]
+fn test_mcp_load_returns_dependency_content_and_shared_token_count() -> Result<()> {
+    let mut fixture = setup_mcp_fixture("mcp_dependency_content")?;
+    fixture.create_skill_in_layer(
+        "dependency-leaf",
+        "---\nid: dependency-leaf\nname: Dependency Leaf\ndescription: Required preparation\nprovides: [preparation-capability]\n---\n\n## Preparation\n\nPREREQUISITE CONTENT: inspect the environment.\n",
+        "project",
+    )?;
+    fixture.create_skill_in_layer(
+        "dependency-root",
+        "---\nid: dependency-root\nname: Dependency Root\ndescription: The requested operation\nrequires: [dependency-leaf]\n---\n\n## Operation\n\nROOT CONTENT: execute the prepared operation.\n",
+        "project",
+    )?;
+    let indexed = fixture.run_ms(&["--robot", "index"]);
+    fixture.assert_success(&indexed, "index dependency skills");
+
+    let mut client = McpClient::spawn(&fixture, false)?;
+    client.initialize()?;
+    let response = client.call_tool(
+        "load",
+        json!({"skill": "dependency-root", "full": true, "deps": "full"}),
+    )?;
+    assert!(!response.tool_is_error());
+    let payload: Value = serde_json::from_str(response.tool_text().unwrap())?;
+    assert_eq!(payload["dependencies_loaded"], json!(["dependency-leaf"]));
+    let dependencies = payload["dependencies"].as_array().unwrap();
+    assert_eq!(dependencies.len(), 1);
+    assert!(
+        dependencies[0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("PREREQUISITE CONTENT")
+    );
+    assert_eq!(
+        payload["token_estimate"].as_u64().unwrap(),
+        payload["root_token_estimate"].as_u64().unwrap()
+            + dependencies[0]["token_count"].as_u64().unwrap()
+    );
+
+    let off = client.call_tool(
+        "load",
+        json!({"skill": "dependency-root", "full": true, "deps": "off"}),
+    )?;
+    assert!(!off.tool_is_error());
+    let payload: Value = serde_json::from_str(off.tool_text().unwrap())?;
+    assert_eq!(payload["dependencies"], json!([]));
+    assert_eq!(payload["dependencies_loaded"], json!([]));
     client.kill();
     Ok(())
 }
@@ -663,11 +1621,76 @@ fn test_mcp_list_show_tools() -> Result<()> {
     let show_text = response.tool_text().expect("Should have tool text");
     let show_result: Value = serde_json::from_str(show_text).expect("Should be valid JSON");
     assert!(
-        show_result["skill"].is_object(),
-        "Should have skill object in show result"
+        show_result.is_object(),
+        "Show result should be a skill object"
+    );
+    assert_eq!(
+        show_result["id"].as_str(),
+        Some(first_skill_id),
+        "Show result should describe the requested skill"
     );
 
     client.kill();
+    Ok(())
+}
+
+#[test]
+fn test_mcp_config_tool_cannot_write() -> Result<()> {
+    let mut fixture = setup_mcp_fixture("mcp_config_cannot_write")?;
+    let config_before = std::fs::read(&fixture.config_path)?;
+
+    fixture.log_step("The config tool advertises no way to write");
+    let mut client = McpClient::spawn(&fixture, false)?;
+    client.initialize()?;
+    let response = client.list_tools()?;
+    let tools = response.result().expect("tools/list result")["tools"]
+        .as_array()
+        .expect("tools array");
+    let config_tool = tools
+        .iter()
+        .find(|tool| tool["name"] == "config")
+        .expect("config tool");
+    assert_eq!(
+        config_tool["inputSchema"]["properties"]["action"]["enum"],
+        json!(["get", "list"])
+    );
+
+    fixture.log_step("Setting a key the safety gate reads is refused");
+    for (key, value) in [
+        ("safety.require_verbatim_approval", "false"),
+        ("safety.dcg_bin", "/tmp/not-the-guard"),
+        ("cass.cass_path", "/tmp/not-cass"),
+    ] {
+        let response = client.call_tool(
+            "config",
+            json!({ "action": "set", "key": key, "value": value }),
+        )?;
+        assert!(
+            response.raw.contains("read-only through MCP"),
+            "set {key} should be refused: {}",
+            response.raw
+        );
+        assert_eq!(
+            std::fs::read(&fixture.config_path)?,
+            config_before,
+            "set {key} must leave the config file alone"
+        );
+    }
+
+    fixture.log_step("The CLI can still write, and the tool reads what it wrote");
+    let response = client.call_tool("config", json!({ "action": "list" }))?;
+    assert!(response.is_success(), "list: {}", response.raw);
+    client.kill();
+
+    let output = fixture.run_ms(&[
+        "--robot",
+        "config",
+        "safety.require_verbatim_approval",
+        "false",
+    ]);
+    fixture.assert_success(&output, "config set through the CLI");
+    assert_ne!(std::fs::read(&fixture.config_path)?, config_before);
+
     Ok(())
 }
 
@@ -956,30 +1979,387 @@ This is a test.
 }
 
 #[test]
-fn test_mcp_suggest_tool() -> Result<()> {
+fn test_mcp_suggest_tool_matches_cli_contextual_ranking() -> Result<()> {
     let mut fixture = setup_mcp_fixture("mcp_suggest_tool")?;
+    let project = fixture.root.join("rust-project");
+    std::fs::create_dir_all(project.join("src"))?;
+    std::fs::write(
+        project.join("Cargo.toml"),
+        "[package]\nname = \"suggest-context\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )?;
+    std::fs::write(project.join("src/main.rs"), "fn main() {}\n")?;
+    let cwd = project.to_string_lossy().into_owned();
 
-    fixture.log_step("Test suggest tool");
+    let cli = fixture.run_ms(&[
+        "--robot",
+        "suggest",
+        "--cwd",
+        &cwd,
+        "--limit",
+        "2",
+        "--explain",
+        "--no-bandit",
+        "--ignore-cooldowns",
+    ]);
+    fixture.assert_success(&cli, "CLI context-aware suggestions");
+    let cli = cli.json();
+
     let mut client = McpClient::spawn(&fixture, false)?;
     client.initialize()?;
-
     let response = client.call_tool(
         "suggest",
         json!({
-            "cwd": fixture.root.to_string_lossy(),
-            "limit": 5
+            "cwd": cwd,
+            "limit": 2,
+            "explain": true,
+            "threshold": 0.0,
+            "no_bandit": true,
+            "ignore_cooldowns": true
         }),
     )?;
-
-    assert!(response.is_success(), "suggest tool should succeed");
-    assert!(
-        !response.contains_ansi(),
-        "Response should not contain ANSI codes"
+    assert!(!response.tool_is_error(), "{}", response.raw);
+    assert!(!response.contains_ansi());
+    let payload: Value = serde_json::from_str(response.tool_text().unwrap())?;
+    assert_eq!(payload["status"], "ok");
+    assert_eq!(payload["cwd"], cwd);
+    assert_eq!(payload["context"]["cwd"], cwd);
+    assert_eq!(
+        payload["context"]["fingerprint"],
+        cli["context"]["fingerprint"]
     );
+    assert_eq!(payload["count"], 2);
+    assert!(
+        payload["detected_contexts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|context| context["project_type"] == "Rust")
+    );
+    let mcp_items = payload["suggestions"].as_array().unwrap();
+    let cli_items = cli["suggestions"].as_array().unwrap();
+    assert_eq!(mcp_items.len(), cli_items.len());
+    for (mcp, cli) in mcp_items.iter().zip(cli_items) {
+        assert_eq!(mcp["skill_id"], cli["skill_id"]);
+        assert!(mcp["skill_id"].as_str().unwrap().starts_with("rust-"));
+        assert!(
+            (mcp["score"].as_f64().unwrap() - cli["confidence"].as_f64().unwrap()).abs()
+                < 0.000_001
+        );
+        assert_eq!(mcp["breakdown"], cli["breakdown"]);
+        assert!(mcp["breakdown"]["context_pct"].as_f64().unwrap() > 0.0);
+        assert!(!mcp["explanation"].as_str().unwrap().is_empty());
+    }
+    assert!(
+        payload["discovery_suggestions"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(payload["loaded_skills"].as_array().unwrap().is_empty());
+    client.kill();
+    Ok(())
+}
 
-    let text = response.tool_text().expect("Should have tool text");
-    println!("[MCP] Suggest result: {}", &text[..text.len().min(500)]);
+#[test]
+fn test_mcp_suggest_full_catalog_filters_threshold_and_cooldowns() -> Result<()> {
+    use ms::storage::sqlite::Database;
+    use ms::suggestions::FeedbackCollector;
 
+    let fixture = setup_mcp_fixture("mcp_suggest_full_catalog")?;
+    let db = Database::open(fixture.ms_root.join("ms.db"))?;
+    let template = db
+        .get_skill("python-async")?
+        .expect("indexed fixture skill");
+    db.with_transaction(|db| {
+        for index in 0..201 {
+            let mut skill = template.clone();
+            skill.id = format!("a-unrelated-{index:04}");
+            skill.name = format!("Unrelated {index}");
+            skill.modified_at = "2099-01-01T00:00:00Z".to_string();
+            db.upsert_skill(&skill)?;
+        }
+        for id in ["zz-wanted", "zz-discovery", "zz-hidden", "zz-deprecated"] {
+            let mut skill = template.clone();
+            skill.id = id.to_string();
+            skill.name = id.to_string();
+            skill.description = "Specialized workflow".to_string();
+            skill.metadata_json = r#"{"tags":["needle-domain"]}"#.to_string();
+            skill.modified_at = "2000-01-01T00:00:00Z".to_string();
+            db.upsert_skill(&skill)?;
+        }
+        Ok(())
+    })?;
+    db.set_user_preference("zz-wanted", "favorite")?;
+    db.set_user_preference("zz-hidden", "hidden")?;
+    db.update_skill_deprecation("zz-deprecated", true, Some("Replaced"))?;
+    drop(db);
+
+    let mut client = McpClient::spawn(&fixture, false)?;
+    client.initialize()?;
+    let mut args = json!({
+        "cwd": fixture.root,
+        "limit": 1,
+        "domain": "needle-domain",
+        "discover": true,
+        "no_bandit": true,
+        "threshold": 1.0
+    });
+
+    // A threshold rejection must not record unseen candidates or cool them down.
+    let response = client.call_tool("suggest", args.clone())?;
+    assert!(!response.tool_is_error(), "{}", response.raw);
+    let rejected: Value = serde_json::from_str(response.tool_text().unwrap())?;
+    assert_eq!(rejected["count"], 0);
+    assert!(
+        rejected["discovery_suggestions"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    let tracking_path = FeedbackCollector::default_path(&fixture.ms_root);
+    let tracking = FeedbackCollector::load_checked(&tracking_path)?;
+    assert!(tracking.suggestions.all_suggestions().is_empty());
+
+    args["threshold"] = json!(0.0);
+    let response = client.call_tool("suggest", args.clone())?;
+    assert!(!response.tool_is_error(), "{}", response.raw);
+    let first: Value = serde_json::from_str(response.tool_text().unwrap())?;
+    assert_eq!(first["count"], 1);
+    assert_eq!(first["suggestions"][0]["skill_id"], "zz-wanted");
+    let discovery = first["discovery_suggestions"].as_array().unwrap();
+    assert_eq!(discovery.len(), 1, "{first}");
+    assert_eq!(discovery[0]["skill_id"], "zz-discovery");
+    assert_eq!(discovery[0]["is_discovery"], true);
+
+    let tracking = FeedbackCollector::load_checked(&tracking_path)?;
+    let shown = tracking.suggestions.all_suggestions();
+    assert_eq!(shown.len(), 2);
+    for record in shown {
+        assert!(["zz-wanted", "zz-discovery"].contains(&record.skill_id.as_str()));
+        assert_eq!(
+            record.context_fingerprint_hash,
+            first["context"]["fingerprint"].as_u64()
+        );
+    }
+
+    let response = client.call_tool("suggest", args)?;
+    assert!(!response.tool_is_error(), "{}", response.raw);
+    let second: Value = serde_json::from_str(response.tool_text().unwrap())?;
+    assert_eq!(
+        first["context"]["fingerprint"],
+        second["context"]["fingerprint"]
+    );
+    assert_eq!(second["count"], 0, "{second}");
+    assert!(
+        second["discovery_suggestions"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "Discovery must respect the same cooldowns: {second}"
+    );
+    client.kill();
+    Ok(())
+}
+
+#[test]
+fn test_mcp_suggest_loads_dependencies_with_shared_budget_and_request_context() -> Result<()> {
+    use ms::core::{BlockType, SkillBlock, SkillSection, SkillSpec};
+    use ms::storage::sqlite::Database;
+
+    let mut fixture = setup_mcp_fixture("mcp_suggest_load_budget")?;
+    let project = fixture.root.join("requested-project");
+    std::fs::create_dir_all(&project)?;
+    std::fs::write(project.join("request.flag"), "enabled")?;
+    std::fs::write(fixture.root.join("server.flag"), "enabled")?;
+
+    let mut spec = SkillSpec::new("composed-task", "Composed Task");
+    spec.metadata.description = "Context-sensitive task with prerequisites".to_string();
+    spec.metadata.tags = vec!["composed".to_string()];
+    spec.metadata.requires = vec!["rust-error-handling".to_string()];
+    spec.sections.push(SkillSection {
+        id: "rules".to_string(),
+        title: "Rules".to_string(),
+        blocks: vec![
+            SkillBlock {
+                id: "foundation".to_string(),
+                block_type: BlockType::Rule,
+                content: "Apply the prerequisite guidance before changing files.".to_string(),
+            },
+            SkillBlock {
+                id: "request-context".to_string(),
+                block_type: BlockType::Rule,
+                content: "::: if file:request.flag :::\nREQUEST_CONTEXT_GUIDANCE\n::: endif :::"
+                    .to_string(),
+            },
+            SkillBlock {
+                id: "server-context".to_string(),
+                block_type: BlockType::Rule,
+                content: "::: if file:server.flag :::\nSERVER_CONTEXT_GUIDANCE\n::: endif :::"
+                    .to_string(),
+            },
+        ],
+    });
+    fixture.create_skill_in_layer(
+        "composed-task",
+        &ms::core::spec_lens::compile_markdown(&spec),
+        "project",
+    )?;
+    std::fs::write(
+        fixture.skills_dirs["project"].join("composed-task/skill.spec.json"),
+        serde_json::to_string_pretty(&spec)?,
+    )?;
+    let indexed = fixture.run_ms(&["--robot", "index"]);
+    fixture.assert_success(&indexed, "index context-sensitive suggested skill");
+
+    let mut client = McpClient::spawn(&fixture, false)?;
+    client.initialize()?;
+    let mut args = json!({
+        "cwd": project,
+        "domain": "composed",
+        "threshold": 0.0,
+        "no_bandit": true,
+        "ignore_cooldowns": true,
+        "discover": true,
+        "limit": 1,
+        "top": 1
+    });
+    for budget in [0, 1] {
+        args["budget"] = json!(budget);
+        args["load"] = json!(false);
+        let response = client.call_tool("suggest", args.clone())?;
+        assert!(!response.tool_is_error(), "{}", response.raw);
+        let payload: Value = serde_json::from_str(response.tool_text().unwrap())?;
+        assert_eq!(payload["count"], 0, "{payload}");
+        assert!(
+            payload["discovery_suggestions"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+
+        args["load"] = json!(true);
+        let response = client.call_tool("suggest", args.clone())?;
+        assert!(!response.tool_is_error(), "{}", response.raw);
+        let payload: Value = serde_json::from_str(response.tool_text().unwrap())?;
+        assert!(
+            payload["loaded_skills"].as_array().unwrap().is_empty(),
+            "{payload}"
+        );
+    }
+    let db = Database::open(fixture.ms_root.join("ms.db"))?;
+    assert_eq!(db.count_skill_usage("composed-task")?, 0);
+    assert_eq!(db.count_skill_usage("rust-error-handling")?, 0);
+    drop(db);
+
+    args["budget"] = json!(1000);
+    let response = client.call_tool("suggest", args.clone())?;
+    assert!(!response.tool_is_error(), "{}", response.raw);
+    let payload: Value = serde_json::from_str(response.tool_text().unwrap())?;
+    let loaded = payload["loaded_skills"].as_array().unwrap();
+    assert_eq!(loaded.len(), 2, "{payload}");
+    assert_eq!(loaded[0]["skill_id"], "rust-error-handling");
+    assert_eq!(loaded[1]["skill_id"], "composed-task");
+    assert!(
+        loaded[0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("## Key Patterns")
+    );
+    let content = loaded[1]["content"].as_str().unwrap();
+    assert!(content.contains("REQUEST_CONTEXT_GUIDANCE"), "{content}");
+    assert!(!content.contains("SERVER_CONTEXT_GUIDANCE"), "{content}");
+    let used: u64 = loaded
+        .iter()
+        .map(|skill| skill["token_count"].as_u64().unwrap())
+        .sum();
+    assert!(used <= 1000, "{payload}");
+
+    // A subsequent request without cwd still uses the server's directory.
+    // Loading with explicit context must not change the process directory.
+    args.as_object_mut().unwrap().remove("cwd");
+    let response = client.call_tool("suggest", args)?;
+    assert!(!response.tool_is_error(), "{}", response.raw);
+    let payload: Value = serde_json::from_str(response.tool_text().unwrap())?;
+    assert_eq!(payload["cwd"], fixture.root.to_string_lossy().as_ref());
+    let content = payload["loaded_skills"][1]["content"].as_str().unwrap();
+    assert!(content.contains("SERVER_CONTEXT_GUIDANCE"), "{content}");
+    assert!(!content.contains("REQUEST_CONTEXT_GUIDANCE"), "{content}");
+    client.kill();
+
+    let db = Database::open(fixture.ms_root.join("ms.db"))?;
+    assert_eq!(db.count_skill_usage("composed-task")?, 2);
+    assert_eq!(db.count_skill_usage("rust-error-handling")?, 2);
+    Ok(())
+}
+
+#[test]
+fn test_mcp_suggest_validates_parameters_and_preserves_empty_context() -> Result<()> {
+    let mut fixture = E2EFixture::new("mcp_suggest_validation");
+    let initialized = fixture.init();
+    fixture.assert_success(&initialized, "init");
+    std::fs::write(
+        fixture.root.join("Cargo.toml"),
+        "[package]\nname = \"empty-catalog\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )?;
+    let mut client = McpClient::spawn(&fixture, false)?;
+    client.initialize()?;
+    let state_paths = [
+        "suggestion_tracking.json",
+        "cooldowns.json",
+        "contextual_bandit.json",
+    ];
+    let state_before: Vec<_> = state_paths
+        .iter()
+        .map(|path| std::fs::read(fixture.ms_root.join(path)).ok())
+        .collect();
+    for invalid in [
+        json!({"limit": -1}),
+        json!({"limit": "5"}),
+        json!({"threshold": -0.1}),
+        json!({"threshold": 1.1}),
+        json!({"threshold": "0.3"}),
+        json!({"threshold": 1e40}),
+        json!({"budget": -1}),
+        json!({"top": -1}),
+        json!({"explain": "true"}),
+        json!({"discover": 1}),
+        json!({"no_bandit": "false"}),
+        json!({"domain": " "}),
+        json!({"cwd": ""}),
+        json!({"cwd": fixture.root.join("missing-directory")}),
+        json!({"unknown_filter": true}),
+    ] {
+        let response = client.call_tool("suggest", invalid)?;
+        assert!(response.tool_is_error(), "{}", response.raw);
+    }
+    for (path, before) in state_paths.iter().zip(state_before) {
+        assert_eq!(std::fs::read(fixture.ms_root.join(path)).ok(), before);
+    }
+
+    let response = client.call_tool(
+        "suggest",
+        json!({"cwd": fixture.root, "discover": true, "no_bandit": true}),
+    )?;
+    assert!(!response.tool_is_error(), "{}", response.raw);
+    let payload: Value = serde_json::from_str(response.tool_text().unwrap())?;
+    assert_eq!(payload["count"], 0);
+    assert_eq!(payload["cwd"], fixture.root.to_string_lossy().as_ref());
+    assert!(payload["context"]["fingerprint"].as_u64().is_some());
+    assert!(
+        payload["detected_contexts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|context| context["project_type"] == "Rust")
+    );
+    assert!(payload["suggestions"].as_array().unwrap().is_empty());
+    assert!(
+        payload["discovery_suggestions"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(payload["loaded_skills"].as_array().unwrap().is_empty());
     client.kill();
     Ok(())
 }
@@ -988,14 +2368,27 @@ fn test_mcp_suggest_tool() -> Result<()> {
 fn test_mcp_index_tool() -> Result<()> {
     let mut fixture = setup_mcp_fixture("mcp_index_tool")?;
 
-    fixture.log_step("Test index tool (re-index)");
+    fixture.log_step("Index a new package through MCP");
     let mut client = McpClient::spawn(&fixture, false)?;
     client.initialize()?;
 
+    // This source is deliberately outside the configured roots. Both its spec
+    // and companion must flow through the normal persistent indexing pipeline.
+    let source = fixture.root.join("external-package");
+    std::fs::create_dir_all(source.join("scripts"))?;
+    std::fs::write(
+        source.join("SKILL.md"),
+        "---\nid: mcp-created\nname: MCP Created\ndescription: Quasarwidget maintenance\n---\n\n## Rules\n\n- Inspect the quasarwidget before applying changes.\n",
+    )?;
+    std::fs::write(
+        source.join("scripts/check.sh"),
+        "echo MCP_INDEX_COMPANION\n",
+    )?;
     let response = client.call_tool(
         "index",
         json!({
-            "force": false
+            "paths": [source],
+            "force": true
         }),
     )?;
 
@@ -1004,10 +2397,166 @@ fn test_mcp_index_tool() -> Result<()> {
         !response.contains_ansi(),
         "Response should not contain ANSI codes"
     );
+    assert!(!response.tool_is_error(), "{}", response.raw);
+    let indexed: Value = serde_json::from_str(response.tool_text().unwrap())?;
+    assert_eq!(indexed["status"], "ok");
+    assert_eq!(indexed["indexed"], 1);
+    assert_eq!(indexed["package_summary"]["skills_with_companions"], 1);
 
-    let text = response.tool_text().expect("Should have tool text");
-    println!("[MCP] Index result: {}", &text[..text.len().min(500)]);
+    // No delay or new server: subsequent requests must observe the commit.
+    let searched = client.call_tool("search", json!({"query": "quasarwidget"}))?;
+    assert!(!searched.tool_is_error(), "{}", searched.raw);
+    let search: Value = serde_json::from_str(searched.tool_text().unwrap())?;
+    assert_eq!(search["results"][0]["id"], "mcp-created");
+
+    // Loading still works after the source disappears because indexing archived
+    // the complete package, rather than only populating the search index.
+    std::fs::rename(&source, fixture.root.join("moved-external-package"))?;
+    let response =
+        client.call_tool("load", json!({"skill": "mcp-created", "level": "complete"}))?;
+    assert!(!response.tool_is_error(), "{}", response.raw);
+    let loaded: Value = serde_json::from_str(response.tool_text().unwrap())?;
+    assert!(
+        loaded["content"]
+            .as_str()
+            .unwrap()
+            .contains("Inspect the quasarwidget")
+    );
+    assert_eq!(loaded["assets"][0]["path"], "scripts/check.sh");
+    assert_eq!(loaded["assets"][0]["content"], "echo MCP_INDEX_COMPANION\n");
+
+    // A finished MCP indexing request must release its writer lock so the CLI
+    // can update the catalog while this same server remains alive.
+    let cli_index = fixture.run_ms(&["--robot", "index", "--force"]);
+    fixture.assert_success(&cli_index, "CLI index after MCP indexing");
+    assert_eq!(cli_index.json()["indexed"], 3);
 
     client.kill();
+    Ok(())
+}
+
+#[test]
+fn test_mcp_index_rejects_invalid_parameters_and_writer_conflicts() -> Result<()> {
+    let fixture = setup_mcp_fixture("mcp_index_rejects_invalid")?;
+    let mut client = McpClient::spawn(&fixture, false)?;
+    client.initialize()?;
+    fixture.create_skill_in_layer(
+        "pending-skill",
+        "---\nid: pending-skill\nname: Pending Skill\ndescription: Pending indexing\n---\n\n## Rules\n\n- Verify the pending task.\n",
+        "project",
+    )?;
+
+    for invalid in [
+        json!({"paths": "./skills"}),
+        json!({"paths": [123]}),
+        json!({"paths": [""]}),
+        json!({"force": "true"}),
+    ] {
+        let response = client.call_tool("index", invalid)?;
+        assert!(response.tool_is_error(), "{}", response.raw);
+    }
+    let writer = ms::search::SearchIndex::open(fixture.ms_root.join("index"))?;
+    let response = client.call_tool("index", json!({}))?;
+    assert!(
+        response.tool_is_error(),
+        "a competing writer must fail before persistence"
+    );
+    let missing = client.call_tool("load", json!({"skill": "pending-skill"}))?;
+    assert!(
+        missing.tool_is_error(),
+        "failed indexing must not persist the pending skill"
+    );
+    drop(writer);
+
+    // Retry uses configured paths when no override is provided.
+    let response = client.call_tool("index", json!({}))?;
+    assert!(!response.tool_is_error(), "{}", response.raw);
+    let indexed: Value = serde_json::from_str(response.tool_text().unwrap())?;
+    assert_eq!(indexed["status"], "ok");
+    assert_eq!(indexed["indexed"], 4);
+    let loaded = client.call_tool("load", json!({"skill": "pending-skill"}))?;
+    assert!(!loaded.tool_is_error(), "{}", loaded.raw);
+    let payload: Value = serde_json::from_str(loaded.tool_text().unwrap())?;
+    assert!(
+        payload["content"]
+            .as_str()
+            .unwrap()
+            .contains("Verify the pending task")
+    );
+    client.kill();
+    Ok(())
+}
+
+#[test]
+fn test_mcp_index_reports_partial_failure_and_keeps_valid_skills_searchable() -> Result<()> {
+    let fixture = setup_mcp_fixture("mcp_index_partial_failure")?;
+    let mut client = McpClient::spawn(&fixture, false)?;
+    client.initialize()?;
+    fixture.create_skill_in_layer(
+        "valid-addition",
+        "---\nid: valid-addition\nname: Valid Addition\ndescription: Nebulalens repair\n---\n\n## Rules\n\n- Inspect the nebulalens.\n",
+        "project",
+    )?;
+    fixture.create_skill_in_layer("malformed", "---\nname: [unterminated\n---\n", "project")?;
+
+    let response = client.call_tool("index", json!({}))?;
+    assert!(
+        response.tool_is_error(),
+        "partial failures must be visible to the agent"
+    );
+    let indexed: Value = serde_json::from_str(response.tool_text().unwrap())?;
+    assert_eq!(indexed["status"], "partial");
+    assert_eq!(indexed["errors"].as_array().unwrap().len(), 1);
+    assert!(
+        indexed["errors"][0]["path"]
+            .as_str()
+            .unwrap()
+            .contains("malformed")
+    );
+    let searched = client.call_tool("search", json!({"query": "nebulalens"}))?;
+    assert!(!searched.tool_is_error(), "{}", searched.raw);
+    let search: Value = serde_json::from_str(searched.tool_text().unwrap())?;
+    assert_eq!(search["results"][0]["id"], "valid-addition");
+
+    let _writer = ms::search::SearchIndex::open(fixture.ms_root.join("index"))?;
+    client.kill();
+    Ok(())
+}
+
+/// Regression test for issue #193: a long-lived `ms mcp serve` must not hold
+/// the Tantivy writer lock for its lifetime, otherwise `ms index` fails for
+/// as long as any agent session is open. The server must keep a read-only
+/// handle between requests, acquiring a temporary writer only for indexing.
+#[test]
+fn test_index_succeeds_while_mcp_server_is_running() -> Result<()> {
+    let mut fixture = setup_mcp_fixture("mcp_index_while_serving")?;
+
+    fixture.log_step("Start MCP server and keep it alive");
+    let mut client = McpClient::spawn(&fixture, false)?;
+    let response = client.initialize()?;
+    assert!(response.is_success(), "Initialize should succeed");
+
+    fixture.log_step("Re-index the catalog while the server is running");
+    let output = fixture.run_ms(&["--robot", "index", "--force"]);
+    fixture.assert_success(&output, "index --force while mcp serve runs");
+    let json = output.json();
+    assert_eq!(json["status"].as_str(), Some("ok"));
+    assert_eq!(json["indexed"].as_u64(), Some(3));
+
+    fixture.log_step("Add a skill and index it incrementally");
+    fixture.create_skill_in_layer("rust-lifetimes", SKILL_RUST_TESTING, "project")?;
+    let output = fixture.run_ms(&["--robot", "index"]);
+    fixture.assert_success(&output, "incremental index while mcp serve runs");
+
+    fixture.log_step("The running server still answers searches");
+    let response = client.call_tool("search", json!({ "query": "rust", "limit": 5 }))?;
+    assert!(
+        response.is_success(),
+        "search tool should succeed: {}",
+        response.raw
+    );
+
+    client.kill();
+    fixture.generate_report();
     Ok(())
 }

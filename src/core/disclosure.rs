@@ -3,11 +3,18 @@
 //! Disclosure reveals skill content incrementally based on need, preventing
 //! context bloat while ensuring agents get the guidance they require.
 
+use std::collections::HashSet;
+use std::path::Path;
+
 use serde::{Deserialize, Serialize};
 
-use super::packing::{ConstrainedPacker, MandatoryPredicate, MandatorySlice, PackConstraints};
+use super::assets::render_companion;
+use super::packing::{
+    ConstrainedPacker, MandatoryPredicate, MandatorySlice, PackConstraints, PackError,
+};
 use super::skill::{
-    ReferenceFile, ScriptFile, SkillAssets, SkillMetadata, SkillSection, SkillSpec,
+    BlockType, CompanionFile, ReferenceFile, ScriptFile, SkillAssets, SkillMetadata, SkillSection,
+    SkillSpec,
 };
 use super::slicing::SkillSlicer;
 
@@ -24,7 +31,8 @@ pub enum DisclosureLevel {
     Minimal,
     /// Level 1: Name, description, key section headers (~200-500 tokens)
     Overview,
-    /// Level 2: Overview + main content, truncated examples (~500-1500 tokens)
+    /// Level 2: Main content with optional examples reduced toward ~1500 tokens.
+    /// Instructions and prerequisites stay intact; use packing for a hard limit.
     Standard,
     /// Level 3: Full SKILL.md content (variable, typically 1000-5000 tokens)
     Full,
@@ -194,6 +202,9 @@ pub struct DisclosedContent {
     /// References (only at Complete level)
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub references: Vec<ReferenceFile>,
+    /// Captured companion file contents (only at Complete level).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assets: Vec<CompanionFile>,
     /// Actual token count of this disclosure
     pub token_estimate: usize,
     /// The disclosure level used
@@ -286,11 +297,28 @@ pub enum RequestType {
 // =============================================================================
 
 /// Generate content at a specified disclosure plan
-#[must_use]
-pub fn disclose(spec: &SkillSpec, assets: &SkillAssets, plan: &DisclosurePlan) -> DisclosedContent {
+pub fn disclose(
+    spec: &SkillSpec,
+    assets: &SkillAssets,
+    plan: &DisclosurePlan,
+) -> Result<DisclosedContent, PackError> {
+    let working_dir = std::env::current_dir().unwrap_or_else(|_| ".".into());
+    disclose_in_dir(spec, assets, plan, &working_dir)
+}
+
+/// Disclose content against the caller's working directory without changing
+/// process state, so simultaneous MCP requests can use different projects.
+pub(crate) fn disclose_in_dir(
+    spec: &SkillSpec,
+    assets: &SkillAssets,
+    plan: &DisclosurePlan,
+    working_dir: &Path,
+) -> Result<DisclosedContent, PackError> {
     match plan {
-        DisclosurePlan::Level(level) => disclose_level(spec, assets, *level),
-        DisclosurePlan::Pack(budget) => disclose_packed(spec, assets, budget),
+        DisclosurePlan::Level(level) => {
+            Ok(disclose_level_in_dir(spec, assets, *level, working_dir))
+        }
+        DisclosurePlan::Pack(budget) => disclose_packed(spec, assets, budget, working_dir),
     }
 }
 
@@ -301,6 +329,16 @@ pub fn disclose_level(
     assets: &SkillAssets,
     level: DisclosureLevel,
 ) -> DisclosedContent {
+    let working_dir = std::env::current_dir().unwrap_or_else(|_| ".".into());
+    disclose_level_in_dir(spec, assets, level, &working_dir)
+}
+
+fn disclose_level_in_dir(
+    spec: &SkillSpec,
+    assets: &SkillAssets,
+    level: DisclosureLevel,
+    working_dir: &Path,
+) -> DisclosedContent {
     match level {
         DisclosureLevel::Minimal => {
             let frontmatter = minimal_frontmatter(&spec.metadata);
@@ -309,6 +347,7 @@ pub fn disclose_level(
                 body: None,
                 scripts: vec![],
                 references: vec![],
+                assets: vec![],
                 token_estimate: estimate_tokens_frontmatter(&spec.metadata, true),
                 level,
                 slices_included: None,
@@ -316,7 +355,7 @@ pub fn disclose_level(
         }
         DisclosureLevel::Overview => {
             let frontmatter = DisclosedFrontmatter::from(&spec.metadata);
-            let body = Some(extract_headings(&spec.sections));
+            let body = Some(extract_headings(&spec.sections, working_dir));
             let token_estimate = estimate_tokens_frontmatter(&spec.metadata, false)
                 + estimate_tokens_body(body.as_deref());
             DisclosedContent {
@@ -324,6 +363,7 @@ pub fn disclose_level(
                 body,
                 scripts: vec![],
                 references: vec![],
+                assets: vec![],
                 token_estimate,
                 level,
                 slices_included: None,
@@ -331,8 +371,7 @@ pub fn disclose_level(
         }
         DisclosureLevel::Standard => {
             let frontmatter = DisclosedFrontmatter::from(&spec.metadata);
-            let full_body = render_sections(&spec.sections);
-            let body = Some(truncate_examples(&full_body, 1500));
+            let body = Some(render_standard_sections(&spec.sections, working_dir, 1500));
             let token_estimate = estimate_tokens_frontmatter(&spec.metadata, false)
                 + estimate_tokens_body(body.as_deref());
             DisclosedContent {
@@ -340,6 +379,7 @@ pub fn disclose_level(
                 body,
                 scripts: vec![],
                 references: vec![],
+                assets: vec![],
                 token_estimate,
                 level,
                 slices_included: None,
@@ -347,7 +387,7 @@ pub fn disclose_level(
         }
         DisclosureLevel::Full => {
             let frontmatter = DisclosedFrontmatter::from(&spec.metadata);
-            let body = Some(render_sections(&spec.sections));
+            let body = Some(render_sections(&spec.sections, working_dir));
             let token_estimate = estimate_tokens_frontmatter(&spec.metadata, false)
                 + estimate_tokens_body(body.as_deref());
             DisclosedContent {
@@ -355,6 +395,7 @@ pub fn disclose_level(
                 body,
                 scripts: vec![],
                 references: vec![],
+                assets: vec![],
                 token_estimate,
                 level,
                 slices_included: None,
@@ -362,7 +403,7 @@ pub fn disclose_level(
         }
         DisclosureLevel::Complete => {
             let frontmatter = DisclosedFrontmatter::from(&spec.metadata);
-            let body = Some(render_sections(&spec.sections));
+            let body = Some(render_sections(&spec.sections, working_dir));
             let token_estimate = estimate_tokens_frontmatter(&spec.metadata, false)
                 + estimate_tokens_body(body.as_deref())
                 + estimate_tokens_assets(assets);
@@ -371,6 +412,7 @@ pub fn disclose_level(
                 body,
                 scripts: assets.scripts.clone(),
                 references: assets.references.clone(),
+                assets: assets.files.clone(),
                 token_estimate,
                 level,
                 slices_included: None,
@@ -378,7 +420,7 @@ pub fn disclose_level(
         }
         DisclosureLevel::Auto => {
             // Default to Standard for Auto
-            disclose_level(spec, assets, DisclosureLevel::Standard)
+            disclose_level_in_dir(spec, assets, DisclosureLevel::Standard, working_dir)
         }
     }
 }
@@ -388,46 +430,47 @@ fn disclose_packed(
     spec: &SkillSpec,
     _assets: &SkillAssets,
     budget: &TokenBudget,
-) -> DisclosedContent {
+    working_dir: &Path,
+) -> Result<DisclosedContent, PackError> {
     // Start with frontmatter (always included)
     let frontmatter = DisclosedFrontmatter::from(&spec.metadata);
     let frontmatter_tokens = estimate_tokens_frontmatter(&spec.metadata, false);
-
-    let slice_budget = budget.tokens.saturating_sub(frontmatter_tokens);
-    if slice_budget < 50 {
-        // Not enough for body, return minimal
-        return DisclosedContent {
-            frontmatter,
-            body: None,
-            scripts: vec![],
-            references: vec![],
-            token_estimate: frontmatter_tokens,
-            level: DisclosureLevel::Minimal,
-            slices_included: Some(0),
-        };
+    if frontmatter_tokens > budget.tokens {
+        return Err(PackError::InsufficientBudget {
+            required: frontmatter_tokens,
+            available: budget.tokens,
+        });
     }
+    let slice_budget = budget.tokens - frontmatter_tokens;
 
     let slice_index = SkillSlicer::slice(spec);
+    let eligible_slices: Vec<_> = slice_index
+        .slices
+        .into_iter()
+        .filter(|slice| {
+            slice
+                .condition
+                .as_ref()
+                .is_none_or(|pred| pred.evaluate(working_dir))
+        })
+        .map(|mut slice| {
+            // Reserve each slice's heading and separator independently. This
+            // upper bound also holds when the packer changes selection order.
+            let overhead = slice
+                .section_title
+                .as_ref()
+                .map_or(2, |title| title.len() + 7);
+            slice.token_estimate = (slice.content.trim_end().len() + overhead).div_ceil(4);
+            slice
+        })
+        .collect();
     let mut constraints = PackConstraints::new(slice_budget, budget.max_per_group);
     constraints.contract = budget.contract.clone();
     constraints
         .mandatory_slices
         .push(MandatorySlice::ByPredicate(MandatoryPredicate::Always));
     let packer = ConstrainedPacker;
-    let packed = match packer.pack(&slice_index.slices, &constraints, budget.mode) {
-        Ok(result) => result,
-        Err(_) => {
-            return DisclosedContent {
-                frontmatter,
-                body: None,
-                scripts: vec![],
-                references: vec![],
-                token_estimate: frontmatter_tokens,
-                level: DisclosureLevel::Minimal,
-                slices_included: Some(0),
-            };
-        }
-    };
+    let packed = packer.pack(&eligible_slices, &constraints, budget.mode)?;
 
     let body_tokens = packed
         .slices
@@ -440,7 +483,6 @@ fn disclose_packed(
         Some(render_packed_body(&packed.slices))
     };
 
-    // Determine effective level based on content included
     let level = if body_tokens < 100 {
         DisclosureLevel::Minimal
     } else if body_tokens < 500 {
@@ -452,15 +494,16 @@ fn disclose_packed(
     };
 
     let slice_count = packed.slices.len();
-    DisclosedContent {
+    Ok(DisclosedContent {
         frontmatter,
         body,
         scripts: vec![],
         references: vec![],
+        assets: vec![],
         token_estimate: frontmatter_tokens + body_tokens,
         level,
         slices_included: Some(slice_count),
-    }
+    })
 }
 
 fn render_packed_body(slices: &[crate::core::skill::SkillSlice]) -> String {
@@ -556,16 +599,16 @@ fn minimal_frontmatter(meta: &SkillMetadata) -> DisclosedFrontmatter {
 }
 
 /// Extract just the headings from sections
-fn extract_headings(sections: &[SkillSection]) -> String {
+fn extract_headings(sections: &[SkillSection], working_dir: &Path) -> String {
     let mut out = String::new();
-    for section in sections {
+    for section in super::slicing::project_sections(sections, |pred| pred.evaluate(working_dir)) {
         out.push_str("## ");
         out.push_str(&section.title);
         out.push('\n');
-        // Add one-line summary if first block is text
-        if let Some(first) = section.blocks.first() {
-            let summary: String = first
+        if let Some(block) = section.blocks.first() {
+            let summary: String = block
                 .content
+                .trim()
                 .lines()
                 .next()
                 .unwrap_or("")
@@ -582,38 +625,88 @@ fn extract_headings(sections: &[SkillSection]) -> String {
     out
 }
 
-/// Render sections to markdown
-fn render_sections(sections: &[SkillSection]) -> String {
+/// Render the sections that can be disclosed in this working directory.
+fn render_sections(sections: &[SkillSection], working_dir: &Path) -> String {
+    render_projected_sections(&super::slicing::project_sections(sections, |pred| {
+        pred.evaluate(working_dir)
+    }))
+}
+
+fn render_projected_sections(sections: &[SkillSection]) -> String {
     let mut out = String::new();
     for section in sections {
         out.push_str("## ");
         out.push_str(&section.title);
         out.push_str("\n\n");
         for block in &section.blocks {
-            out.push_str(&block.content);
+            out.push_str(block.content.trim());
             out.push_str("\n\n");
         }
     }
     out
 }
 
-/// Truncate examples and code blocks to fit within token budget
-fn truncate_examples(body: &str, max_tokens: usize) -> String {
-    // Simple heuristic: 4 chars per token
-    let max_chars = max_tokens * 4;
-    if body.len() <= max_chars {
-        return body.to_string();
+/// Keep main instructions intact and omit only whole optional examples.
+///
+/// Standard's target is deliberately soft: losing a later rule, warning, or
+/// prerequisite to a long introduction is worse than exceeding the target.
+/// Explicit token budgets go through the constrained packer instead.
+fn render_standard_sections(
+    sections: &[SkillSection],
+    working_dir: &Path,
+    target_tokens: usize,
+) -> String {
+    const OMITTED_EXAMPLE: &str = "[... example omitted; use --level full ...]";
+
+    let mut projected =
+        super::slicing::project_sections(sections, |pred| pred.evaluate(working_dir));
+    let full_body = render_projected_sections(&projected);
+    let target_bytes = target_tokens.saturating_mul(4);
+    if full_body.len() <= target_bytes {
+        return full_body;
     }
 
-    // Try to truncate at a good boundary (end of section)
-    let truncated: String = body.chars().take(max_chars).collect();
-    if let Some(last_section) = truncated.rfind("\n## ") {
-        truncated[..last_section].to_string() + "\n\n[... truncated ...]"
-    } else if let Some(last_para) = truncated.rfind("\n\n") {
-        truncated[..last_para].to_string() + "\n\n[... truncated ...]"
-    } else {
-        truncated + "\n\n[... truncated ...]"
+    // Projection strips directives after checking their dependency closure.
+    // Consult the original blocks so any example required by visible content
+    // also remains whole, including transitive example prerequisites.
+    let visible_ids: HashSet<_> = projected
+        .iter()
+        .flat_map(|section| &section.blocks)
+        .map(|block| block.id.as_str())
+        .collect();
+    let prerequisites: HashSet<String> = sections
+        .iter()
+        .flat_map(|section| &section.blocks)
+        .filter(|block| visible_ids.contains(block.id.as_str()))
+        .flat_map(|block| super::slicing::extract_block_directives(&block.content).2)
+        .collect();
+    drop(visible_ids);
+    let optional_example = |block: &super::skill::SkillBlock| {
+        block.block_type == BlockType::Code && !prerequisites.contains(&block.id)
+    };
+
+    // Reserve all main content, headings, separators, and omission markers
+    // before considering any example. Selection never cuts a code fence or
+    // a UTF-8 sequence, and an early example cannot displace later guidance.
+    let mut used_bytes = full_body.len();
+    for block in projected.iter().flat_map(|section| &section.blocks) {
+        if optional_example(block) {
+            used_bytes = used_bytes - block.content.trim().len() + OMITTED_EXAMPLE.len();
+        }
     }
+    for block in projected.iter_mut().flat_map(|section| &mut section.blocks) {
+        if !optional_example(block) {
+            continue;
+        }
+        let with_example = used_bytes - OMITTED_EXAMPLE.len() + block.content.trim().len();
+        if with_example <= target_bytes || with_example <= used_bytes {
+            used_bytes = with_example;
+        } else {
+            block.content = OMITTED_EXAMPLE.to_string();
+        }
+    }
+
+    render_projected_sections(&projected)
 }
 
 /// Estimate tokens for frontmatter
@@ -656,7 +749,18 @@ fn estimate_tokens_assets(assets: &SkillAssets) -> usize {
         .iter()
         .map(|r| r.path.to_string_lossy().len() + r.file_type.len() + 10)
         .sum::<usize>();
-    (scripts + refs) / 4
+    let payload_bytes = if assets.files.is_empty() {
+        0
+    } else {
+        let json_bytes = serde_json::json!(&assets.files).to_string().len();
+        let human_bytes = assets
+            .files
+            .iter()
+            .map(|file| render_companion(file).len())
+            .sum::<usize>();
+        json_bytes.max(human_bytes)
+    };
+    (scripts + refs + payload_bytes).div_ceil(4)
 }
 
 // =============================================================================
@@ -666,6 +770,334 @@ fn estimate_tokens_assets(assets: &SkillAssets) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::skill::{BlockType, PackContract, SkillBlock};
+
+    fn policy_spec() -> SkillSpec {
+        let mut spec = SkillSpec::new("safe", "Safe");
+        spec.sections.push(SkillSection {
+            id: "rules".into(),
+            title: "Rules".into(),
+            blocks: vec![SkillBlock {
+                id: "policy-secrets".into(),
+                block_type: BlockType::Rule,
+                content: "Never leak secrets.".into(),
+            }],
+        });
+        spec
+    }
+
+    #[test]
+    fn complete_disclosure_carries_payloads_and_counts_encoded_contents() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("SKILL.md"), "# Package\n").unwrap();
+        std::fs::create_dir(dir.path().join("scripts")).unwrap();
+        std::fs::create_dir(dir.path().join("assets")).unwrap();
+        let script = "echo \"quotes and \\\\ backslashes\"\n".repeat(100);
+        std::fs::write(dir.path().join("scripts/check.sh"), &script).unwrap();
+        std::fs::write(dir.path().join("assets/data.bin"), [0, 255, 10, 128]).unwrap();
+        let snapshot = super::super::assets::discover(&dir.path().join("SKILL.md")).unwrap();
+        let assets = snapshot.with_contents();
+        let spec = policy_spec();
+        let complete = disclose_level(&spec, &assets, DisclosureLevel::Complete);
+        assert_eq!(complete.assets, snapshot.files);
+        assert_eq!(complete.scripts.len(), 1);
+        let full = disclose_level(&spec, &assets, DisclosureLevel::Full);
+        let encoded_bytes = serde_json::json!(&complete.assets).to_string().len();
+        let rendered_bytes = complete
+            .assets
+            .iter()
+            .map(|file| render_companion(file).len())
+            .sum::<usize>();
+        assert!(
+            complete.token_estimate
+                >= full.token_estimate + encoded_bytes.max(rendered_bytes).div_ceil(4)
+        );
+        assert!(
+            complete
+                .assets
+                .iter()
+                .any(|file| file.content.as_deref() == Some(script.as_str()))
+        );
+
+        for level in [
+            DisclosureLevel::Minimal,
+            DisclosureLevel::Overview,
+            DisclosureLevel::Standard,
+            DisclosureLevel::Full,
+        ] {
+            let disclosed = disclose_level(&spec, &assets, level);
+            assert!(disclosed.assets.is_empty());
+            assert!(disclosed.scripts.is_empty());
+            assert!(disclosed.references.is_empty());
+        }
+        let packed = disclose(
+            &spec,
+            &assets,
+            &DisclosurePlan::Pack(TokenBudget::new(1000)),
+        )
+        .unwrap();
+        assert!(packed.assets.is_empty());
+        assert!(packed.token_estimate <= 1000);
+    }
+
+    #[test]
+    fn explicit_working_directory_controls_level_and_packed_disclosure() {
+        let enabled = tempfile::tempdir().unwrap();
+        let disabled = tempfile::tempdir().unwrap();
+        std::fs::write(enabled.path().join("enabled.flag"), "").unwrap();
+        let spec = crate::core::spec_lens::parse_markdown(
+            "# Scoped Skill\n\nDescription.\n\n## Rules\n\n\
+             ::: if file:enabled.flag :::\nPROJECT_ONLY_CONTENT\n::: endif :::\n",
+        )
+        .unwrap();
+        let assets = SkillAssets::default();
+        for plan in [
+            DisclosurePlan::Level(DisclosureLevel::Overview),
+            DisclosurePlan::Level(DisclosureLevel::Standard),
+            DisclosurePlan::Level(DisclosureLevel::Full),
+            DisclosurePlan::Level(DisclosureLevel::Complete),
+            DisclosurePlan::Level(DisclosureLevel::Auto),
+            DisclosurePlan::Pack(TokenBudget::new(2000)),
+        ] {
+            let visible = disclose_in_dir(&spec, &assets, &plan, enabled.path()).unwrap();
+            let hidden = disclose_in_dir(&spec, &assets, &plan, disabled.path()).unwrap();
+            assert!(
+                visible
+                    .body
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("PROJECT_ONLY_CONTENT"),
+                "{plan:?}"
+            );
+            assert!(
+                !hidden
+                    .body
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("PROJECT_ONLY_CONTENT"),
+                "{plan:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn prerequisite_closure_is_required_at_every_unpacked_disclosure_level() {
+        use crate::core::skill::{BlockType, SkillBlock};
+        let dir = tempfile::tempdir().unwrap();
+        let block = |id: &str, content: &str| SkillBlock {
+            id: id.into(),
+            block_type: BlockType::Text,
+            content: content.into(),
+        };
+        let section = |title: &str, blocks| SkillSection {
+            id: title.to_lowercase(),
+            title: title.into(),
+            blocks,
+        };
+        let mut spec = SkillSpec::new("example", "Example");
+        spec.sections = vec![
+            section(
+                "Dependent",
+                vec![block("leaf", "::: requires middle :::\nUSE_PROVIDER")],
+            ),
+            section(
+                "Intermediate",
+                vec![block("middle", "::: requires base :::\nUSE_BASE")],
+            ),
+            section(
+                "Provider",
+                vec![block(
+                    "base",
+                    "::: if file:enabled :::\nBASE\n::: endif :::",
+                )],
+            ),
+            section("Available", vec![block("always", "ALWAYS")]),
+            section(
+                "Broken",
+                vec![block("missing", "::: requires absent :::\nBROKEN")],
+            ),
+            section(
+                "Cycle",
+                vec![
+                    block("left", "::: requires right :::\nCYCLE_LEFT"),
+                    block("right", "::: requires left :::\nCYCLE_RIGHT"),
+                ],
+            ),
+        ];
+        for enabled in [false, true] {
+            if enabled {
+                std::fs::write(dir.path().join("enabled"), "").unwrap();
+            }
+            for level in [
+                DisclosureLevel::Overview,
+                DisclosureLevel::Standard,
+                DisclosureLevel::Full,
+                DisclosureLevel::Complete,
+            ] {
+                let view = disclose_level_in_dir(&spec, &SkillAssets::default(), level, dir.path());
+                let body = view.body.unwrap();
+                assert_eq!(body.contains("USE_PROVIDER"), enabled, "{level:?}: {body}");
+                assert_eq!(body.contains("## Provider"), enabled);
+                assert!(body.contains("ALWAYS"));
+                assert!(!body.contains("BROKEN") && !body.contains("CYCLE"));
+                assert!(!body.contains("::: requires"));
+            }
+        }
+    }
+
+    #[test]
+    fn conditional_scope_is_filtered_at_every_disclosure_level() {
+        let dir = tempfile::tempdir().unwrap();
+        let gate = dir.path().join("enabled.flag");
+        let md = format!(
+            "# Scoped Skill\n\nDescription.\n\n## Conditional Rules\n\n\
+             ::: if file:{} :::\nGATED_FIRST\n\nGATED_SECOND\n\n\
+             ```sh\necho GATED_CODE\n```\n::: endif :::\n\n\
+             ## Always\n\nALWAYS_VISIBLE\n",
+            gate.display()
+        );
+        let spec = crate::core::spec_lens::parse_markdown(&md).unwrap();
+        let assets = SkillAssets::default();
+        for level in [
+            DisclosureLevel::Overview,
+            DisclosureLevel::Standard,
+            DisclosureLevel::Full,
+            DisclosureLevel::Complete,
+        ] {
+            let disclosed = disclose_level(&spec, &assets, level);
+            let body = disclosed.body.unwrap();
+            assert!(body.contains("ALWAYS_VISIBLE"), "{level:?}: {body}");
+            assert!(!body.contains("GATED_"), "{level:?}: {body}");
+            assert!(!body.contains("Conditional Rules"), "{level:?}: {body}");
+            assert!(!body.contains("::: if"), "{level:?}: {body}");
+        }
+        let packed = disclose(
+            &spec,
+            &assets,
+            &DisclosurePlan::Pack(TokenBudget::new(2000)),
+        )
+        .unwrap();
+        assert!(!packed.body.unwrap().contains("GATED_"));
+        std::fs::write(gate, "").unwrap();
+        let full = disclose_level(&spec, &assets, DisclosureLevel::Full);
+        let body = full.body.unwrap();
+        for expected in [
+            "GATED_FIRST",
+            "GATED_SECOND",
+            "GATED_CODE",
+            "ALWAYS_VISIBLE",
+        ] {
+            assert!(body.contains(expected), "{body}");
+        }
+        let overview = disclose_level(&spec, &assets, DisclosureLevel::Overview);
+        assert!(overview.body.unwrap().contains("GATED_FIRST"));
+        let packed = disclose(
+            &spec,
+            &assets,
+            &DisclosurePlan::Pack(TokenBudget::new(2000)),
+        )
+        .unwrap();
+        let body = packed.body.unwrap();
+        assert!(body.contains("GATED_SECOND"));
+        assert!(body.contains("GATED_CODE"));
+    }
+
+    #[test]
+    fn test_pack_rejects_insufficient_frontmatter_budget() {
+        let spec = policy_spec();
+        let required = estimate_tokens_frontmatter(&spec.metadata, false);
+        let result = disclose(
+            &spec,
+            &SkillAssets::default(),
+            &DisclosurePlan::Pack(TokenBudget::new(required - 1)),
+        );
+        assert!(matches!(result, Err(PackError::InsufficientBudget { .. })));
+    }
+
+    #[test]
+    fn test_pack_small_budget_keeps_required_policy() {
+        let spec = policy_spec();
+        let frontmatter = estimate_tokens_frontmatter(&spec.metadata, false);
+        let budget = frontmatter + 20;
+        let disclosed = disclose(
+            &spec,
+            &SkillAssets::default(),
+            &DisclosurePlan::Pack(TokenBudget::new(budget)),
+        )
+        .unwrap();
+        assert!(disclosed.body.unwrap().contains("Never leak secrets."));
+        assert_eq!(disclosed.slices_included, Some(1));
+        assert!(disclosed.token_estimate <= budget);
+        assert!(
+            disclose(
+                &spec,
+                &SkillAssets::default(),
+                &DisclosurePlan::Pack(TokenBudget::new(frontmatter)),
+            )
+            .is_err(),
+            "a mandatory policy cannot silently disappear"
+        );
+    }
+
+    #[test]
+    fn test_pack_propagates_missing_contract_slice() {
+        let spec = policy_spec();
+        let mut budget = TokenBudget::new(1000);
+        budget.contract = Some(PackContract {
+            id: "require-missing".into(),
+            description: "Must include an unavailable prerequisite".into(),
+            required_groups: vec![],
+            mandatory_slices: vec!["missing".into()],
+            max_per_group: None,
+            group_weights: None,
+            tag_weights: None,
+        });
+        let result = disclose(
+            &spec,
+            &SkillAssets::default(),
+            &DisclosurePlan::Pack(budget),
+        );
+        assert!(matches!(
+            result,
+            Err(PackError::MissingMandatorySlice { .. })
+        ));
+    }
+
+    #[test]
+    fn test_pack_accounts_for_heading_when_first_block_is_omitted() {
+        let mut spec = policy_spec();
+        spec.sections[0].title = "A long mandatory policy heading ".repeat(8);
+        spec.sections[0].blocks.insert(
+            0,
+            SkillBlock {
+                id: "large-introduction".into(),
+                block_type: BlockType::Text,
+                content: "Optional introduction. ".repeat(200),
+            },
+        );
+        let frontmatter = estimate_tokens_frontmatter(&spec.metadata, false);
+        assert!(
+            disclose(
+                &spec,
+                &SkillAssets::default(),
+                &DisclosurePlan::Pack(TokenBudget::new(frontmatter + 20)),
+            )
+            .is_err(),
+            "the policy's heading must fit even when an earlier block does not"
+        );
+        let budget = frontmatter + 100;
+        let disclosed = disclose(
+            &spec,
+            &SkillAssets::default(),
+            &DisclosurePlan::Pack(TokenBudget::new(budget)),
+        )
+        .unwrap();
+        let body = disclosed.body.unwrap();
+        assert!(body.contains("Never leak secrets."));
+        assert!(!body.contains("Optional introduction."));
+        assert!(frontmatter + body.len().div_ceil(4) <= budget);
+        assert!(disclosed.token_estimate <= budget);
+    }
 
     #[test]
     fn test_disclosure_level_from_str() {
@@ -807,10 +1239,171 @@ mod tests {
     }
 
     #[test]
-    fn test_truncate_examples() {
-        let body = "## Section 1\n\nContent here.\n\n## Section 2\n\nMore content.";
-        let truncated = truncate_examples(body, 10); // Very small budget
-        assert!(truncated.contains("[... truncated ...]"));
+    fn standard_disclosure_preserves_late_instructions_and_whole_examples() {
+        let dir = tempfile::tempdir().unwrap();
+        let markdown = format!(
+            "# Safe Workflow\n\nDescription.\n\n## Examples\n\n~~~~rust\n{}\n~~~~\n\n\
+             ```rust\nlet concise_example = true;\n```\n\n\
+             ## Critical Rules\n\nNever overwrite unreviewed changes.\n\n\
+             ## Pitfalls\n\nDo not trust an unverified result.\n\n\
+             ## Checklist\n\n- [ ] Validate before publishing.\n\n\
+             ## Commands\n\n```sh\ncargo check\n```\n",
+            "// LARGE_EXAMPLE: 確認してください\n".repeat(400)
+        );
+        let spec = crate::core::spec_lens::parse_markdown(&markdown).unwrap();
+        let disclosed = disclose_in_dir(
+            &spec,
+            &SkillAssets::default(),
+            &DisclosurePlan::Level(DisclosureLevel::Standard),
+            dir.path(),
+        )
+        .unwrap();
+        let body = disclosed.body.unwrap();
+        for instruction in [
+            "Never overwrite unreviewed changes.",
+            "Do not trust an unverified result.",
+            "- [ ] Validate before publishing.",
+            "```sh\ncargo check\n```",
+        ] {
+            assert!(
+                body.contains(instruction),
+                "lost instruction: {instruction}"
+            );
+        }
+        assert!(body.contains("```rust\nlet concise_example = true;\n```"));
+        assert!(!body.contains("LARGE_EXAMPLE"));
+        assert!(!body.contains("~~~~"));
+        assert!(body.contains("example omitted; use --level full"));
+        assert_eq!(
+            body.lines().filter(|line| line.starts_with("```")).count(),
+            4
+        );
+        assert_eq!(
+            disclosed.token_estimate,
+            estimate_tokens_frontmatter(&spec.metadata, false) + body.len() / 4
+        );
+        assert!(disclosed.token_estimate <= 1500);
+    }
+
+    #[test]
+    fn standard_disclosure_preserves_main_content_above_its_soft_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut spec = policy_spec();
+        spec.sections.insert(
+            0,
+            SkillSection {
+                id: "context".into(),
+                title: "Context".into(),
+                blocks: vec![SkillBlock {
+                    id: "long-main-content".into(),
+                    block_type: BlockType::Text,
+                    content: "Context needed to apply this workflow. ".repeat(300),
+                }],
+            },
+        );
+        let assets = SkillAssets::default();
+        let standard = disclose_level_in_dir(&spec, &assets, DisclosureLevel::Standard, dir.path());
+        let full = disclose_level_in_dir(&spec, &assets, DisclosureLevel::Full, dir.path());
+        assert!(
+            standard
+                .body
+                .as_deref()
+                .unwrap()
+                .contains("Never leak secrets.")
+        );
+        assert_eq!(standard.body, full.body);
+        assert_eq!(standard.token_estimate, full.token_estimate);
+        assert!(standard.token_estimate > 1500);
+    }
+
+    #[test]
+    fn standard_disclosure_retains_transitive_example_prerequisites() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut spec = policy_spec();
+        spec.sections[0].blocks[0].content =
+            "::: requires setup-example :::\nNever leak secrets.".into();
+        spec.sections.push(SkillSection {
+            id: "examples".into(),
+            title: "Examples".into(),
+            blocks: vec![
+                SkillBlock {
+                    id: "setup-example".into(),
+                    block_type: BlockType::Code,
+                    content: format!(
+                        "::: requires base-example :::\n```rust\n{}\n```",
+                        "// REQUIRED_SETUP\n".repeat(400)
+                    ),
+                },
+                SkillBlock {
+                    id: "base-example".into(),
+                    block_type: BlockType::Code,
+                    content: "```rust\nlet required_base = true;\n```".into(),
+                },
+                SkillBlock {
+                    id: "optional-example".into(),
+                    block_type: BlockType::Code,
+                    content: format!("```rust\n{}\n```", "// OPTIONAL\n".repeat(400)),
+                },
+            ],
+        });
+        let disclosed = disclose_level_in_dir(
+            &spec,
+            &SkillAssets::default(),
+            DisclosureLevel::Standard,
+            dir.path(),
+        );
+        let body = disclosed.body.unwrap();
+        assert!(body.contains("Never leak secrets."));
+        assert!(body.contains(&"// REQUIRED_SETUP\n".repeat(400)));
+        assert!(body.contains("let required_base = true;"));
+        assert!(!body.contains("OPTIONAL"));
+        assert!(!body.contains("::: requires"));
+        assert!(disclosed.token_estimate > 1500);
+    }
+
+    #[test]
+    fn standard_disclosure_filters_conditions_before_reducing_examples() {
+        let enabled = tempfile::tempdir().unwrap();
+        let disabled = tempfile::tempdir().unwrap();
+        std::fs::write(enabled.path().join("enabled.flag"), "").unwrap();
+        let markdown = format!(
+            "# Scoped Workflow\n\nDescription.\n\n## Examples\n\n```rust\n{}\n```\n\n\
+             ## Conditional Rules\n\n::: if file:enabled.flag :::\n\
+             GATED_INSTRUCTION\n::: endif :::\n\n\
+             ## Rules\n\nALWAYS_VISIBLE\n",
+            "// LONG_OPTIONAL_EXAMPLE\n".repeat(400)
+        );
+        let spec = crate::core::spec_lens::parse_markdown(&markdown).unwrap();
+        for (working_dir, expected) in [(enabled.path(), true), (disabled.path(), false)] {
+            let disclosed = disclose_in_dir(
+                &spec,
+                &SkillAssets::default(),
+                &DisclosurePlan::Level(DisclosureLevel::Standard),
+                working_dir,
+            )
+            .unwrap();
+            let body = disclosed.body.unwrap();
+            assert_eq!(body.contains("GATED_INSTRUCTION"), expected);
+            assert_eq!(body.contains("Conditional Rules"), expected);
+            assert!(body.contains("ALWAYS_VISIBLE"));
+            assert!(!body.contains("LONG_OPTIONAL_EXAMPLE"));
+            assert!(!body.contains("::: if"));
+        }
+    }
+
+    #[test]
+    fn standard_disclosure_leaves_short_rendering_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = crate::core::spec_lens::parse_markdown(
+            "# Short Skill\n\nDescription.\n\n## Rules\n\nKeep this rule.\n\n\
+             ## Examples\n\n```rust\nlet sample = \"🙂\";\n```\n",
+        )
+        .unwrap();
+        let assets = SkillAssets::default();
+        let standard = disclose_level_in_dir(&spec, &assets, DisclosureLevel::Standard, dir.path());
+        let full = disclose_level_in_dir(&spec, &assets, DisclosureLevel::Full, dir.path());
+        assert_eq!(standard.body, full.body);
+        assert_eq!(standard.token_estimate, full.token_estimate);
     }
 
     #[test]

@@ -76,7 +76,14 @@ impl ValidationRule for RequiredMetadataRule {
 
     fn fix(&self, skill: &mut SkillSpec, diagnostic: &Diagnostic) -> Result<()> {
         if diagnostic.message.contains("description") {
-            skill.metadata.description = format!("TODO: Add description for {}", skill.metadata.id);
+            let label = if !skill.metadata.name.trim().is_empty() {
+                skill.metadata.name.trim()
+            } else if !skill.metadata.id.trim().is_empty() {
+                skill.metadata.id.trim()
+            } else {
+                "this skill"
+            };
+            skill.metadata.description = format!("TODO: Add description for {label}");
             Ok(())
         } else {
             Err(crate::error::MsError::NotImplemented(
@@ -326,6 +333,38 @@ mod tests {
 
         let diagnostics = rule.validate(&ctx);
         assert!(diagnostics.is_empty());
+    }
+
+    #[test]
+    fn test_required_metadata_autofix_keeps_placeholder_lint_firing() {
+        use crate::lint::rules::quality::MeaningfulDescriptionRule;
+
+        let req_rule = RequiredMetadataRule;
+        let quality_rule = MeaningfulDescriptionRule::default();
+        let config = ValidationConfig::new();
+        let mut skill = SkillSpec::new("deploy-checks", "Deploy Checks");
+        skill.metadata.description.clear();
+
+        let diags = req_rule.validate(&make_context(&skill, &config));
+        let desc_diag = diags
+            .iter()
+            .find(|d| d.message.contains("description"))
+            .expect("empty description should trigger required-metadata warning");
+        req_rule
+            .fix(&mut skill, desc_diag)
+            .expect("auto-fix should succeed");
+
+        assert!(
+            req_rule.validate(&make_context(&skill, &config)).is_empty(),
+            "auto-fix must satisfy required-metadata"
+        );
+        let quality_diags = quality_rule.validate(&make_context(&skill, &config));
+        assert!(
+            quality_diags
+                .iter()
+                .any(|d| d.message.contains("placeholder")),
+            "auto-fixed description must still trigger placeholder warning, got: {quality_diags:?}"
+        );
     }
 
     #[test]

@@ -28,15 +28,18 @@ pub fn run(ctx: &AppContext, args: &OutcomeArgs) -> Result<()> {
         ));
     }
 
-    let skill_id = resolve_skill_id(ctx, &args.skill)?;
     let success = args.success;
-    ctx.db.record_skill_outcome(&skill_id, success)?;
+    let skill_id = crate::suggestions::learning::record_outcome(ctx, &args.skill, success)?;
+    let contextual_reward = if success { 1.0 } else { 0.0 };
+    let aggregated_reward = contextual_reward;
 
     if ctx.output_format != OutputFormat::Human {
         let payload = serde_json::json!({
             "status": "ok",
             "skill_id": skill_id,
             "success": success,
+            "contextual_reward": contextual_reward,
+            "aggregated_reward": aggregated_reward,
         });
         return emit_json(&payload);
     }
@@ -45,21 +48,10 @@ pub fn run(ctx: &AppContext, args: &OutcomeArgs) -> Result<()> {
     layout
         .title("Outcome Recorded")
         .kv("Skill", &skill_id)
-        .kv("Outcome", if success { "success" } else { "failure" });
+        .kv("Outcome", if success { "success" } else { "failure" })
+        .kv("Reward", &format!("{aggregated_reward:.2}"));
     crate::cli::output::emit_human(layout);
     Ok(())
-}
-
-fn resolve_skill_id(ctx: &AppContext, input: &str) -> Result<String> {
-    if let Some(skill) = ctx.db.get_skill(input)? {
-        return Ok(skill.id);
-    }
-    if let Ok(Some(alias)) = ctx.db.resolve_alias(input) {
-        if let Some(skill) = ctx.db.get_skill(&alias.canonical_id)? {
-            return Ok(skill.id);
-        }
-    }
-    Err(MsError::SkillNotFound(format!("skill not found: {input}")))
 }
 
 #[cfg(test)]

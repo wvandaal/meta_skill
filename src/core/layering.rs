@@ -255,10 +255,11 @@ impl LayeredRegistry {
         // Single candidate - no conflicts possible
         if sorted.len() == 1 {
             let (layer, candidate) = sorted[0];
-            return Ok(Some(ResolvedSkill::from_single(
-                candidate.spec.clone(),
-                *layer,
-            )));
+            let mut resolved_skill = ResolvedSkill::from_single(candidate.spec.clone(), *layer);
+            let overlay_results =
+                self.apply_overlays(id, &mut resolved_skill.spec, &OverlayContext::from_env());
+            resolved_skill.overlay_results = overlay_results;
+            return Ok(Some(resolved_skill));
         }
 
         // Multiple candidates - resolve conflicts
@@ -416,6 +417,98 @@ impl LayeredRegistry {
             .get(id)
             .and_then(|by_layer| by_layer.get(&layer))
     }
+
+    /// Populate a `LayeredRegistry` by scanning configured skill path buckets on disk.
+    #[must_use]
+    pub fn from_skill_paths(skill_paths: &crate::config::SkillPathsConfig) -> Self {
+        let mut registry =
+            Self::with_strategies(ConflictStrategy::default(), MergeStrategy::default());
+        let expand = |p: &str| -> std::path::PathBuf {
+            if let Some(stripped) = p.strip_prefix("~/") {
+                if let Some(home) = dirs::home_dir() {
+                    return home.join(stripped);
+                }
+            }
+            std::path::PathBuf::from(p)
+        };
+
+        let buckets = [
+            (&skill_paths.community, SkillLayer::Base),
+            (&skill_paths.global, SkillLayer::Org),
+            (&skill_paths.project, SkillLayer::Project),
+            (&skill_paths.local, SkillLayer::User),
+        ];
+
+        for (paths, layer) in buckets {
+            for raw_path in paths {
+                let root = expand(raw_path);
+                if !root.exists() {
+                    continue;
+                }
+                for entry in walkdir::WalkDir::new(&root)
+                    .max_depth(4)
+                    .follow_links(false)
+                    .into_iter()
+                    .filter_map(std::result::Result::ok)
+                {
+                    if entry.file_type().is_file() && entry.file_name() == "SKILL.md" {
+                        if let Ok(content) = std::fs::read_to_string(entry.path()) {
+                            if let Ok(mut spec) = crate::core::spec_lens::parse_markdown(&content) {
+                                if spec.metadata.id.is_empty() {
+                                    if let Some(parent_name) = entry
+                                        .path()
+                                        .parent()
+                                        .and_then(|p| p.file_name())
+                                        .and_then(|n| n.to_str())
+                                    {
+                                        spec.metadata.id = parent_name.to_string();
+                                    }
+                                }
+                                if !spec.metadata.id.is_empty() {
+                                    registry.register(SkillCandidate {
+                                        spec,
+                                        layer,
+                                        source_path: entry.path().display().to_string(),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        registry
+    }
+
+    /// Load and register overlays for all registered skills from `<ms_root>/overlays`,
+    /// returning both registered overlay count and deduplicated load warnings.
+    pub fn load_overlays_from_root_with_warnings(
+        &mut self,
+        ms_root: &std::path::Path,
+    ) -> (usize, Vec<crate::core::overlay::OverlayLoadWarning>) {
+        let mut count = 0;
+        let mut warnings = Vec::new();
+        let ids = self.list_ids();
+        for id in ids {
+            let report = crate::core::overlay::load_overlays_for_skill_with_warnings(ms_root, &id);
+            for overlay in report.overlays {
+                self.register_overlay(overlay);
+                count += 1;
+            }
+            for warning in report.warnings {
+                if !warnings.contains(&warning) {
+                    warnings.push(warning);
+                }
+            }
+        }
+        (count, warnings)
+    }
+
+    /// Load and register overlays for all registered skills from `<ms_root>/overlays`.
+    pub fn load_overlays_from_root(&mut self, ms_root: &std::path::Path) -> usize {
+        self.load_overlays_from_root_with_warnings(ms_root).0
+    }
 }
 
 impl LayeredRegistry {
@@ -451,7 +544,7 @@ fn detect_section_conflicts(
     higher_layer: SkillLayer,
     lower: &SkillSpec,
     lower_layer: SkillLayer,
-    _merge_strategy: MergeStrategy,
+    merge_strategy: MergeStrategy,
 ) -> Vec<ConflictDetail> {
     let mut conflicts = Vec::new();
 
@@ -467,12 +560,19 @@ fn detect_section_conflicts(
                 || !diff.lower_only.is_empty()
                 || !diff.modified.is_empty()
             {
+                let resolution = if matches!(merge_strategy, MergeStrategy::PreferSections)
+                    && diff.modified.is_empty()
+                {
+                    ConflictResolution::Merged
+                } else {
+                    ConflictResolution::HigherWins
+                };
                 conflicts.push(ConflictDetail {
                     section_id: higher_section.id.clone(),
                     section_name: higher_section.title.clone(),
                     higher_layer,
                     lower_layer,
-                    resolution: ConflictResolution::HigherWins,
+                    resolution,
                     diff: Some(diff),
                 });
             }
@@ -942,5 +1042,41 @@ mod tests {
         assert_eq!(conflicts[0].section_id, "s1");
         assert_eq!(conflicts[1].section_id, "s2");
         assert_eq!(conflicts[2].section_id, "s3");
+    }
+
+    #[test]
+    fn test_from_skill_paths_detects_multi_layer_candidates() {
+        let temp = tempfile::tempdir().unwrap();
+        let org_dir = temp.path().join("org").join("shared-skill");
+        let project_dir = temp.path().join("project").join("shared-skill");
+        std::fs::create_dir_all(&org_dir).unwrap();
+        std::fs::create_dir_all(&project_dir).unwrap();
+
+        std::fs::write(
+            org_dir.join("SKILL.md"),
+            "---\nid: shared-skill\nname: Shared Skill\ndescription: Org version\n---\n\n# Shared Skill\n\n## Rules\n\nOrg rule.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            project_dir.join("SKILL.md"),
+            "---\nid: shared-skill\nname: Shared Skill\ndescription: Project version\n---\n\n# Shared Skill\n\n## Rules\n\nProject override rule.\n",
+        )
+        .unwrap();
+
+        let paths = crate::config::SkillPathsConfig {
+            global: vec![temp.path().join("org").display().to_string()],
+            project: vec![temp.path().join("project").display().to_string()],
+            community: vec![],
+            local: vec![],
+        };
+
+        let registry = LayeredRegistry::from_skill_paths(&paths);
+        assert_eq!(
+            registry.candidate_layers("shared-skill"),
+            vec![SkillLayer::Org, SkillLayer::Project]
+        );
+        let resolved = registry.effective("shared-skill").unwrap().unwrap();
+        assert_eq!(resolved.source_layer, SkillLayer::Project);
+        assert!(resolved.has_conflicts());
     }
 }

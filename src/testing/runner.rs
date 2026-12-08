@@ -7,9 +7,10 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use super::definition::{Requirement, SkipCondition, TestDefinition};
+use super::definition::TestDefinition;
 use super::steps::StepExecutor;
 use crate::app::AppContext;
+use crate::core::resolution::resolve_skill_reference;
 use crate::error::{MsError, Result};
 
 /// Options for controlling test execution.
@@ -98,6 +99,121 @@ impl SkillTestReport {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_status_serialization() {
+        let json = serde_json::to_string(&TestStatus::Passed).unwrap();
+        assert_eq!(json, "\"passed\"");
+        let json = serde_json::to_string(&TestStatus::Failed).unwrap();
+        assert_eq!(json, "\"failed\"");
+        let json = serde_json::to_string(&TestStatus::Skipped).unwrap();
+        assert_eq!(json, "\"skipped\"");
+        let json = serde_json::to_string(&TestStatus::Timeout).unwrap();
+        assert_eq!(json, "\"timeout\"");
+    }
+
+    #[test]
+    fn test_status_deserialization() {
+        let s: TestStatus = serde_json::from_str("\"passed\"").unwrap();
+        assert_eq!(s, TestStatus::Passed);
+        let s: TestStatus = serde_json::from_str("\"failed\"").unwrap();
+        assert_eq!(s, TestStatus::Failed);
+    }
+
+    #[test]
+    fn test_report_success_all_passed() {
+        let report = SkillTestReport {
+            skill_id: "test-skill".to_string(),
+            tests_run: 3,
+            passed: 3,
+            failed: 0,
+            skipped: 0,
+            duration_ms: 100,
+            results: vec![],
+        };
+        assert!(report.success());
+    }
+
+    #[test]
+    fn test_report_success_with_failures() {
+        let report = SkillTestReport {
+            skill_id: "test-skill".to_string(),
+            tests_run: 3,
+            passed: 2,
+            failed: 1,
+            skipped: 0,
+            duration_ms: 200,
+            results: vec![],
+        };
+        assert!(!report.success());
+    }
+
+    #[test]
+    fn test_report_success_with_skipped_only() {
+        let report = SkillTestReport {
+            skill_id: "test-skill".to_string(),
+            tests_run: 2,
+            passed: 0,
+            failed: 0,
+            skipped: 2,
+            duration_ms: 0,
+            results: vec![],
+        };
+        assert!(report.success());
+    }
+
+    #[test]
+    fn test_result_serialization_roundtrip() {
+        let result = TestResult {
+            name: "my test".to_string(),
+            status: TestStatus::Failed,
+            duration_ms: 42,
+            failures: vec!["exit_code mismatch".to_string()],
+        };
+        let json = serde_json::to_string(&result).unwrap();
+        let parsed: TestResult = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.name, "my test");
+        assert_eq!(parsed.status, TestStatus::Failed);
+        assert_eq!(parsed.duration_ms, 42);
+        assert_eq!(parsed.failures.len(), 1);
+    }
+
+    #[test]
+    fn test_options_default() {
+        let opts = TestOptions::default();
+        assert!(!opts.verbose);
+        assert!(!opts.fail_fast);
+        assert!(opts.test_name.is_none());
+        assert!(opts.include_tags.is_empty());
+        assert!(opts.exclude_tags.is_empty());
+        assert!(opts.timeout_override.is_none());
+    }
+
+    #[test]
+    fn test_report_serialization() {
+        let report = SkillTestReport {
+            skill_id: "my-skill".to_string(),
+            tests_run: 1,
+            passed: 1,
+            failed: 0,
+            skipped: 0,
+            duration_ms: 50,
+            results: vec![TestResult {
+                name: "basic".to_string(),
+                status: TestStatus::Passed,
+                duration_ms: 50,
+                failures: vec![],
+            }],
+        };
+        let json = serde_json::to_string(&report).unwrap();
+        assert!(json.contains("\"skill_id\":\"my-skill\""));
+        assert!(json.contains("\"passed\":1"));
+    }
+}
+
 /// Runner for skill tests.
 pub struct SkillTestRunner<'a> {
     ctx: &'a AppContext,
@@ -130,8 +246,11 @@ impl<'a> SkillTestRunner<'a> {
     }
 
     /// Run tests for a specific skill.
-    pub fn run_for_skill(&self, skill_id: &str) -> Result<SkillTestReport> {
+    pub fn run_for_skill(&self, skill_ref: &str) -> Result<SkillTestReport> {
         let start = Instant::now();
+        let resolved = resolve_skill_reference(&self.ctx.db, skill_ref)?
+            .ok_or_else(|| MsError::SkillNotFound(skill_ref.to_string()))?;
+        let skill_id = resolved.skill.id.as_str();
         let tests = self.discover_tests(skill_id)?;
 
         let mut results = Vec::new();
@@ -160,19 +279,19 @@ impl<'a> SkillTestRunner<'a> {
             }
 
             // Check skip conditions
-            if self.should_skip(&test) {
+            if let Some(reason) = test.should_skip() {
                 skipped += 1;
                 results.push(TestResult {
                     name: test.name.clone(),
                     status: TestStatus::Skipped,
                     duration_ms: 0,
-                    failures: vec!["Skipped by skip_if condition".to_string()],
+                    failures: vec![format!("Skipped by skip_if condition: {reason}")],
                 });
                 continue;
             }
 
             // Check requirements
-            if let Some(missing) = self.check_requirements(&test) {
+            if let Err(missing) = test.check_requirements() {
                 skipped += 1;
                 results.push(TestResult {
                     name: test.name.clone(),
@@ -184,7 +303,7 @@ impl<'a> SkillTestRunner<'a> {
             }
 
             // Run the test
-            let result = self.run_test(&test)?;
+            let result = self.run_test(skill_id, &test)?;
 
             match result.status {
                 TestStatus::Passed => passed += 1,
@@ -279,17 +398,7 @@ impl<'a> SkillTestRunner<'a> {
                 .extension()
                 .is_some_and(|ext| ext == "yaml" || ext == "yml")
             {
-                let content = std::fs::read_to_string(&path).map_err(|e| {
-                    MsError::Config(format!("Failed to read {}: {e}", path.display()))
-                })?;
-
-                let test: TestDefinition = serde_yaml::from_str(&content).map_err(|e| {
-                    MsError::ValidationFailed(format!(
-                        "Failed to parse test {}: {e}",
-                        path.display()
-                    ))
-                })?;
-
+                let test = TestDefinition::from_file(&path)?;
                 tests.push(test);
             }
         }
@@ -301,10 +410,7 @@ impl<'a> SkillTestRunner<'a> {
     fn should_run_test(&self, test: &TestDefinition) -> bool {
         // If include tags specified, test must have at least one
         if !self.options.include_tags.is_empty() {
-            let has_include = test
-                .tags
-                .iter()
-                .any(|t| self.options.include_tags.contains(t));
+            let has_include = self.options.include_tags.iter().any(|t| test.has_tag(t));
             if !has_include {
                 return false;
             }
@@ -312,10 +418,7 @@ impl<'a> SkillTestRunner<'a> {
 
         // If exclude tags specified, test must not have any
         if !self.options.exclude_tags.is_empty() {
-            let has_exclude = test
-                .tags
-                .iter()
-                .any(|t| self.options.exclude_tags.contains(t));
+            let has_exclude = self.options.exclude_tags.iter().any(|t| test.has_tag(t));
             if has_exclude {
                 return false;
             }
@@ -324,80 +427,8 @@ impl<'a> SkillTestRunner<'a> {
         true
     }
 
-    /// Check skip conditions.
-    fn should_skip(&self, test: &TestDefinition) -> bool {
-        let conditions = match &test.skip_if {
-            Some(c) => c,
-            None => return false,
-        };
-
-        for condition in conditions {
-            match condition {
-                SkipCondition::Platform(platform) => {
-                    let current = std::env::consts::OS;
-                    if platform == current {
-                        return true;
-                    }
-                }
-                SkipCondition::CommandMissing(cmd) => {
-                    if which::which(cmd).is_err() {
-                        return true;
-                    }
-                }
-                SkipCondition::FileMissing(path) => {
-                    if !std::path::Path::new(path).exists() {
-                        return true;
-                    }
-                }
-                SkipCondition::EnvMissing(var) => {
-                    if std::env::var(var).is_err() {
-                        return true;
-                    }
-                }
-            }
-        }
-
-        false
-    }
-
-    /// Check requirements and return the first missing one.
-    fn check_requirements(&self, test: &TestDefinition) -> Option<String> {
-        let requirements = match &test.requires {
-            Some(r) => r,
-            None => return None,
-        };
-
-        for req in requirements {
-            match req {
-                Requirement::Command(cmd) => {
-                    if which::which(cmd).is_err() {
-                        return Some(format!("command '{cmd}'"));
-                    }
-                }
-                Requirement::Env(var) => {
-                    if std::env::var(var).is_err() {
-                        return Some(format!("environment variable '{var}'"));
-                    }
-                }
-                Requirement::File(path) => {
-                    if !std::path::Path::new(path).exists() {
-                        return Some(format!("file '{path}'"));
-                    }
-                }
-                Requirement::Platform(platform) => {
-                    let current = std::env::consts::OS;
-                    if current != platform {
-                        return Some(format!("platform '{platform}' (current: {current})"));
-                    }
-                }
-            }
-        }
-
-        None
-    }
-
     /// Run a single test.
-    fn run_test(&self, test: &TestDefinition) -> Result<TestResult> {
+    fn run_test(&self, skill_id: &str, test: &TestDefinition) -> Result<TestResult> {
         let start = Instant::now();
         let timeout = self
             .options
@@ -409,7 +440,11 @@ impl<'a> SkillTestRunner<'a> {
             eprintln!("[TEST] Running: {}", test.name);
         }
 
-        let mut executor = StepExecutor::new(self.ctx, self.options.verbose);
+        // `run:` steps go to a shell. The gate fails closed, so with no dcg a step is refused
+        // and the test fails with the reason.
+        let mut executor = StepExecutor::new(self.ctx, self.options.verbose)
+            .with_skill_id(skill_id.to_string())
+            .with_safety(crate::security::SafetyGate::from_context(self.ctx));
         let mut failures = Vec::new();
 
         // Run setup steps
@@ -451,6 +486,16 @@ impl<'a> SkillTestRunner<'a> {
         }
 
         let duration = start.elapsed();
+        if self.options.verbose {
+            let tctx = executor.test_context();
+            eprintln!(
+                "[TEST] Completed {}: tokens_used={}, vars={}, last_exit={:?}",
+                test.name,
+                tctx.tokens_used,
+                tctx.variables.len(),
+                tctx.last_exit_code
+            );
+        }
         let timed_out = duration > timeout && failures.iter().any(|f| f.contains("timed out"));
 
         let status = if timed_out {
